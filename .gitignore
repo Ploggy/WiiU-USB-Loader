@@ -1,0 +1,9 @@
+build/
+*.elf
+*.rpx
+*.wuhb
+*.zip
+sd/
+icon-preview.png
+libfat/wiiu/wiiu_release/
+libfat/wiiu/lib/
