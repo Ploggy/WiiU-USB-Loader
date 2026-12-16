@@ -72,13 +72,6 @@ On the SD card:
 - `sd:/wiiu/usbloader/saves/<title id>/` holds the saves, kept separate from installed copies of the same game.
 - `sd:/wiiu/usbloader/cache/` holds the running game's code. It's emptied and recopied at every launch.
 
-## Known issues
-
-- **Minecraft: Wii U Edition** crashes if closed with HOME while a world is running. This is the game's own bug and
-  happens with installed copies too. Use *Save & Quit* first.
-- Games whose online services were shut down show their usual network error codes (e.g. Minecraft 102-2471).
-- Loading is limited by the Wii U's USB 2.0 port (about 30 MB/s), so some loads are slower than from internal storage.
-
 ## How it works
 
 1. The app reads the game's `meta.xml`, `app.xml` and `cos.xml`, copies `code/` (merged with `update/code/`) to
