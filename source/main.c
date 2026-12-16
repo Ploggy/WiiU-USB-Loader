@@ -35,6 +35,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#define APP_VERSION "v0.6.1" // keep in step with the plugin and the release tag
 #define USB_GAMES "usb:/wiiu/games"
 #define SD_ROOT   "fs:/vol/external01/"
 #define CACHE_DIR "wiiu/usbloader/cache" // relative to SD root (Mocha takes SD-relative paths)
@@ -137,7 +138,7 @@ static void drawFrame(const char *hint) {
     fillRect(0, 0, SCREEN_W, SCREEN_H, 18, 22, 30);
     fillRect(0, 0, SCREEN_W, 80, 30, 38, 52);
     drawText(gFontBig, WHITE, 40, 16, 0, 0, "WiiU USB Loader");
-    drawText(gFontSmall, GREY, SCREEN_W - 40, 30, 2, 0, "games from usb:/wiiu/games");
+    drawText(gFontSmall, GREY, SCREEN_W - 40, 30, 2, 0, "games from usb:/wiiu/games  -  " APP_VERSION);
     fillRect(0, SCREEN_H - 56, SCREEN_W, 56, 30, 38, 52);
     if (hint) drawText(gFontSmall, GREY, 40, SCREEN_H - 44, 0, 0, "%s", hint);
 }
