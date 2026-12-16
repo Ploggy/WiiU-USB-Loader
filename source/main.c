@@ -777,8 +777,10 @@ int main(int argc, char **argv) {
         screen = SCREEN_ERROR;
     } else {
         gUsbMounted = 1;
+        OSTime scanStart = OSGetTime();
         scanGames();
-        LOG("%d games found, plugin loaded: %d", gGameCount, gPluginLoaded);
+        LOG("%d games found in %lu ms (%lu-byte sectors), plugin loaded: %d", gGameCount,
+            (unsigned long) OSTicksToMilliseconds(OSGetTime() - scanStart), (unsigned long) usbDiscSectorSize(), gPluginLoaded);
         if (!isDir(USB_GAMES)) {
             fail("No /wiiu/games folder on the USB drive", "Put each game in usb:/wiiu/games/<Name [ID]>/ with code, content and meta.");
             screen = SCREEN_ERROR;
