@@ -7,6 +7,7 @@
 //   3. write sd:/wiiu/usbloader/pending.txt for the WiiU USB Loader plugin (content + save redirection)
 //   4. launch Daily Log as the host
 // Needs: the Mocha fork in Aroma's setup modules and WiiUUSBLoader.wps loaded.
+#include "usb_disc.h"
 #include "usb_partition.h"
 
 #include <SDL2/SDL.h>
@@ -478,7 +479,7 @@ static void checkPlugin(void) {
 static void unmountUsb(void) {
     if (!gUsbMounted) return;
     fatUnmount("usb");
-    Mocha_usb_disc_interface.shutdown(); // fatUnmount doesn't release libmocha's USB handles
+    UsbLdr_usb_disc_interface.shutdown(); // fatUnmount doesn't release the USB handles
     gUsbMounted = 0;
 }
 
@@ -763,14 +764,14 @@ int main(int argc, char **argv) {
     checkPlugin();
     MochaUtilsStatus mres = Mocha_InitLibrary();
     gMochaOk              = mres == MOCHA_RESULT_SUCCESS;
-    const DISC_INTERFACE *usb = &Mocha_usb_disc_interface;
+    const DISC_INTERFACE *usb = &UsbLdr_usb_disc_interface;
     if (!gMochaOk) {
         fail("Mocha isn't running", "WiiU USB Loader needs Aroma with the WiiU USB Loader Mocha build (%s).", Mocha_GetStatusStr(mres));
         screen = SCREEN_ERROR;
     } else if (!usb->startup() || !usb->isInserted()) {
         fail("No USB drive found", "Connect a FAT32 (MBR) USB drive with games in /wiiu/games, then restart.");
         screen = SCREEN_ERROR;
-    } else if (!fatMount("usb", usb, findPartitionStart(usb), 8, 64)) {
+    } else if (!usbMountFat("usb", usb)) {
         usb->shutdown();
         fail("Can't read the USB drive", "It must be formatted FAT32 with an MBR partition table.");
         screen = SCREEN_ERROR;
