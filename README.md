@@ -26,6 +26,8 @@ It has three parts. You need all three:
 - A Wii U running **Aroma** (firmware 5.5.x), with an SD card.
 - A USB drive formatted **FAT32** with an **MBR** partition table (not GPT, not exFAT, not the Wii U's own format).
   Drives over 32 GB need a third-party tool to format as FAT32 (for example *guiformat* / *FAT32 Format* on Windows).
+  Drives with 512-byte sectors are limited to 2 TB by MBR; drives with 4096-byte (4K) sectors can go up to 16 TB.
+  The loader detects the sector size by itself. Tested with a 62 GB drive (512-byte sectors) and a 4 TB drive (4K).
 - **Daily Log**, a system app every Wii U has. The loader runs games in its place, so it must not be deleted.
 - Your own dumps of the games (and their updates and DLC) in the usual `code` / `content` / `meta` folder format.
 
