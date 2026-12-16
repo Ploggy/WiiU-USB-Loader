@@ -15,7 +15,7 @@ TOPDIR ?= $(CURDIR)
 #-------------------------------------------------------------------------------
 APP_NAME	:= WiiU USB Loader
 APP_SHORTNAME	:= WiiU USB Loader
-APP_AUTHOR	:= Sean
+APP_AUTHOR	:= sw684
 
 include $(DEVKITPRO)/wut/share/wut_rules
 
