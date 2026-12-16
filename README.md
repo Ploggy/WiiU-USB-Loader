@@ -1,5 +1,14 @@
 # WiiU USB Loader
 
+> [!WARNING]
+> **Proof of concept.** This is an experimental project, provided **as-is, without warranty of any kind**, express or
+> implied (see the [LICENSE](LICENSE)). It patches the console's system software while it runs. Use it at your own
+> risk, and keep backups of your saves.
+>
+> **AI disclosure:** the code in this repository was written by an AI (Anthropic's Claude), under the direction of
+> and tested by [@sw684](https://github.com/sw684). The exception is `libfat/`, an existing library by its authors with
+> AI-written patches (see [libfat/README.md](libfat/README.md)).
+
 Run Wii U games, with their updates and DLC, from a **FAT32 USB drive** on [Aroma](https://aroma.foryour.cafe/).
 A Loadiine-style loader: games stay as plain folders on the drive (`usb:/wiiu/games/<game>/`) instead of being
 installed, and saves go to the SD card.
