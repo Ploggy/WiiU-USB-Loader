@@ -36,7 +36,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define APP_VERSION "v0.7.0" // keep in step with the plugin and the release tag
+#define APP_VERSION "v0.7.1" // keep in step with the plugin and the release tag
 #define USB_GAMES "usb:/wiiu/games"
 #define SD_ROOT   "fs:/vol/external01/"
 #define CACHE_DIR "wiiu/usbloader/cache" // relative to SD root (Mocha takes SD-relative paths)
@@ -771,7 +771,7 @@ int main(int argc, char **argv) {
     } else if (!usb->startup() || !usb->isInserted()) {
         fail("No USB drive found", "Connect a FAT32 (MBR) USB drive with games in /wiiu/games, then restart.");
         screen = SCREEN_ERROR;
-    } else if (!usbMountFat("usb", usb)) {
+    } else if (!usbMountFat("usb", usb, 8)) { // 256 KB cache: the app only lists folders
         usb->shutdown();
         fail("Can't read the USB drive", "It must be formatted FAT32 with an MBR partition table.");
         screen = SCREEN_ERROR;

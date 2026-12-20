@@ -59,6 +59,9 @@ There is no emulator path; test on real hardware running Aroma.
 ## Things already learned
 
 - USB drives must be FAT32 with an MBR partition table. 4K-sector drives work (the disc interface reads in the drive's own sector size).
+- Big games (BotW: Actor/Pack, Model, Terrain/A/MainField have thousands of files each) were slow because FAT has no
+  directory index: libfat now keeps a name index per directory (`libfat/README.md`). The plugin mounts with a 1 MB
+  cache (`usbMountFat(..., 32)`), the app with 256 KB.
 - Folder names up to 254 characters work (libfat's limit). Name buffers are 256 and path buffers 512.
 - Saves go to the SD card, not the USB drive, so they stay separate from installed copies of the same game.
 - Games need their own cos.xml memory values; with the homebrew defaults DK Tropical Freeze and MK8 ran out of memory.
