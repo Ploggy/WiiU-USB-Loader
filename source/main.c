@@ -8,6 +8,7 @@
 //   4. launch Daily Log as the host
 // Needs: the Mocha fork in Aroma's setup modules and WiiUUSBLoader.wps loaded.
 #include "forwarder_create.h"
+#include "carousel.h"
 #include "usb_disc.h"
 #include "usb_partition.h"
 
@@ -148,7 +149,7 @@ static void drawFrame(const char *hint) {
 
 // ---------------------------------------------------------------- input (VPAD + Wii Remote/Pro/Classic via KPAD)
 
-enum { BTN_UP = 1, BTN_DOWN = 2, BTN_LEFT = 4, BTN_RIGHT = 8, BTN_A = 16, BTN_B = 32, BTN_PLUS = 64 , BTN_Y = 1 << 12};
+enum { BTN_UP = 1, BTN_DOWN = 2, BTN_LEFT = 4, BTN_RIGHT = 8, BTN_A = 16, BTN_B = 32, BTN_PLUS = 64, BTN_MINUS = 1 << 13, BTN_Y = 1 << 12 };
 
 static uint32_t gHeld, gPressed;
 static int gRepeatTimer;
@@ -168,6 +169,9 @@ static void pollInput(void) {
         if (v.hold & VPAD_BUTTON_B) vpadHeld |= BTN_B;
         if (v.hold & VPAD_BUTTON_PLUS) vpadHeld |= BTN_PLUS;
         if (v.hold & VPAD_BUTTON_Y) vpadHeld |= BTN_Y;
+            if (v.hold & VPAD_BUTTON_MINUS) vpadHeld |= BTN_MINUS;
+        if (v.leftStick.x < -0.6f) vpadHeld |= BTN_LEFT;
+        if (v.leftStick.x > 0.6f) vpadHeld |= BTN_RIGHT;
         if (v.leftStick.y > 0.6f) vpadHeld |= BTN_UP;
         if (v.leftStick.y < -0.6f) vpadHeld |= BTN_DOWN;
     } else if (verr == VPAD_READ_INVALID_CONTROLLER) {
@@ -185,11 +189,14 @@ static void pollInput(void) {
             if (h & WPAD_PRO_BUTTON_UP) held |= BTN_UP;
             if (h & WPAD_PRO_BUTTON_DOWN) held |= BTN_DOWN;
             if (h & WPAD_PRO_BUTTON_LEFT) held |= BTN_LEFT;
+            if (h & WPAD_PRO_STICK_L_EMULATION_LEFT) held |= BTN_LEFT;
             if (h & WPAD_PRO_BUTTON_RIGHT) held |= BTN_RIGHT;
+            if (h & WPAD_PRO_STICK_L_EMULATION_RIGHT) held |= BTN_RIGHT;
             if (h & WPAD_PRO_BUTTON_A) held |= BTN_A;
             if (h & WPAD_PRO_BUTTON_B) held |= BTN_B;
             if (h & WPAD_PRO_BUTTON_PLUS) held |= BTN_PLUS;
             if (h & WPAD_PRO_BUTTON_Y) held |= BTN_Y;
+            if (h & WPAD_PRO_BUTTON_MINUS) held |= BTN_MINUS;
         } else {
             uint32_t h = k.hold;
             if (h & WPAD_BUTTON_UP) held |= BTN_UP;
@@ -200,23 +207,27 @@ static void pollInput(void) {
             if (h & WPAD_BUTTON_B) held |= BTN_B;
             if (h & WPAD_BUTTON_PLUS) held |= BTN_PLUS;
             if (h & WPAD_BUTTON_1) held |= BTN_Y;
+            if (h & WPAD_BUTTON_MINUS) held |= BTN_MINUS;
             if (k.extensionType == WPAD_EXT_CLASSIC || k.extensionType == WPAD_EXT_MPLUS_CLASSIC) {
                 uint32_t c = k.classic.hold;
                 if (c & WPAD_CLASSIC_BUTTON_UP) held |= BTN_UP;
+                if (c & (WPAD_CLASSIC_BUTTON_LEFT | WPAD_CLASSIC_STICK_L_EMULATION_LEFT)) held |= BTN_LEFT;
+                if (c & (WPAD_CLASSIC_BUTTON_RIGHT | WPAD_CLASSIC_STICK_L_EMULATION_RIGHT)) held |= BTN_RIGHT;
                 if (c & WPAD_CLASSIC_BUTTON_DOWN) held |= BTN_DOWN;
                 if (c & WPAD_CLASSIC_BUTTON_A) held |= BTN_A;
                 if (c & WPAD_CLASSIC_BUTTON_B) held |= BTN_B;
                 if (c & WPAD_CLASSIC_BUTTON_PLUS) held |= BTN_PLUS;
                 if (c & WPAD_CLASSIC_BUTTON_Y) held |= BTN_Y;
+            if (c & WPAD_CLASSIC_BUTTON_MINUS) held |= BTN_MINUS;
             }
         }
     }
 
     gPressed = held & ~gHeld;
     // Held up/down repeats after 0.4 s, every 0.1 s (at 60 fps).
-    if (held & (BTN_UP | BTN_DOWN)) {
-        if (gPressed & (BTN_UP | BTN_DOWN)) gRepeatTimer = 24;
-        else if (--gRepeatTimer <= 0) { gPressed |= held & (BTN_UP | BTN_DOWN); gRepeatTimer = 6; }
+    if (held & (BTN_UP | BTN_DOWN | BTN_LEFT | BTN_RIGHT)) {
+        if (gPressed & (BTN_UP | BTN_DOWN | BTN_LEFT | BTN_RIGHT)) gRepeatTimer = 24;
+        else if (--gRepeatTimer <= 0) { gPressed |= held & (BTN_UP | BTN_DOWN | BTN_LEFT | BTN_RIGHT); gRepeatTimer = 6; }
     }
     gHeld = held;
 }
@@ -351,6 +362,7 @@ static SDL_Texture *loadTga(const char *path) {
 typedef struct {
     char folder[256]; // folder name in usb:/wiiu/games
     char id[32];      // "[AKBE01]" in the folder name, or the title id
+    char id6[8];      // GameTDB ID, from meta.xml
     char name[256];   // meta.xml longname_en, or the folder name
     char problem[128];// why it can't be launched (empty if fine)
     int hasUpdate;    // update/ (0005000E title) present and matching: its code and content are used
@@ -451,6 +463,10 @@ static void scanGames(void) {
                 snprintf(tid, sizeof tid, "%s", v);
                 if (!g->id[0]) snprintf(g->id, sizeof g->id, "%s", v);
             }
+            char code[32], company[16];
+            if (xmlValue(xml, "product_code", code, sizeof code) && xmlValue(xml, "company_code", company, sizeof company) &&
+                strlen(code) >= 4 && strlen(company) >= 2)
+                snprintf(g->id6, sizeof g->id6, "%.4s%.2s", code + strlen(code) - 4, company + strlen(company) - 2);
             free(xml);
         }
         if (!g->id[0]) snprintf(g->id, sizeof g->id, "game%d", gGameCount);
@@ -855,6 +871,9 @@ int main(int argc, char **argv) {
 
     int sel = 0, top = 0;
     const int rowH = 112, listY = 100, rows = 5;
+    int carousel = 0;
+    carouselInit(gGameCount);
+    for (int i = 0; i < gGameCount; i++) carouselSetGame(i, gGames[i].id6, gGames[i].icon);
     // Started from a forwarder: go straight to its game
     readWantedGame();
     if (screen == SCREEN_LIST && gWanted[0]) {
@@ -862,6 +881,7 @@ int main(int argc, char **argv) {
         while (i < gGameCount && strcmp(gGames[i].folder, gWanted)) i++;
         if (i < gGameCount) {
             sel    = i;
+            carouselStop();
             screen = launchGame(&gGames[i]) == 0 ? SCREEN_LAUNCHING : SCREEN_ERROR;
         } else {
             fail("Game not found", "%s isn't on this USB drive.", gWanted);
@@ -880,15 +900,18 @@ int main(int argc, char **argv) {
 
         if (screen == SCREEN_LIST) {
             if (gGameCount) {
-                if (gPressed & BTN_UP) sel = (sel + gGameCount - 1) % gGameCount;
-                if (gPressed & BTN_DOWN) sel = (sel + 1) % gGameCount;
-                if (gPressed & BTN_LEFT) sel = sel - rows < 0 ? 0 : sel - rows;
-                if (gPressed & BTN_RIGHT) sel = sel + rows >= gGameCount ? gGameCount - 1 : sel + rows;
+                if (!carousel && (gPressed & BTN_UP)) sel = (sel + gGameCount - 1) % gGameCount;
+                if (!carousel && (gPressed & BTN_DOWN)) sel = (sel + 1) % gGameCount;
+                int step = carousel ? 1 : rows;
+                if (gPressed & BTN_LEFT) sel = sel - step < 0 ? 0 : sel - step;
+                if (gPressed & BTN_RIGHT) sel = sel + step >= gGameCount ? gGameCount - 1 : sel + step;
             }
             if (sel < top) top = sel;
             if (sel >= top + rows) top = sel - rows + 1;
 
+            if (gPressed & BTN_MINUS) carousel = !carousel;
             if ((gPressed & BTN_A) && gGameCount) {
+                carouselStop();
                 if (launchGame(&gGames[sel]) == 0) screen = SCREEN_LAUNCHING;
                 else screen = SCREEN_ERROR;
                 continue;
@@ -900,7 +923,18 @@ int main(int argc, char **argv) {
                 continue;
             }
 
-            drawFrame("D-Pad: choose    A: start    Y: add to Wii U Menu    HOME: exit");
+            if (carousel && gGameCount) {
+                drawFrame("Left/Right: choose    A: start    Y: add to menu    -: list    HOME: exit");
+                carouselDraw(gRen, sel);
+                const Game *g = &gGames[sel];
+                drawText(gFont, g->problem[0] ? DIM : WHITE, SCREEN_W / 2, 610, 1, 1180, "%s", g->name);
+                if (!g->problem[0]) drawText(gFontSmall, DIM, SCREEN_W / 2, 650, 1, 1180, "ID: %s", g->id6);
+                if (g->problem[0]) drawText(gFontSmall, RED, SCREEN_W / 2, 650, 1, 1180, "%s", g->problem);
+                SDL_RenderPresent(gRen);
+                continue;
+            }
+
+            drawFrame("D-Pad: choose    A: start    Y: add to menu    -: covers    HOME: exit");
             if (gPluginLoaded == 0) drawText(gFontSmall, RED, SCREEN_W - 40, SCREEN_H - 44, 2, 0, "WiiU USB Loader plugin not installed");
             else if (gPluginLoaded == 1) drawText(gFontSmall, GREEN, SCREEN_W - 40, SCREEN_H - 44, 2, 0, "Plugin installed");
             if (!gGameCount) {
@@ -936,6 +970,7 @@ int main(int argc, char **argv) {
         SDL_RenderPresent(gRen);
     }
 
+    carouselStop();
     unmountUsb();
     if (gMochaOk) Mocha_DeInitLibrary();
     for (int i = 0; i < gGameCount; i++)
