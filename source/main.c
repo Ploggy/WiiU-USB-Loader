@@ -152,6 +152,7 @@ static void drawFrame(const char *hint) {
 enum { BTN_UP = 1, BTN_DOWN = 2, BTN_LEFT = 4, BTN_RIGHT = 8, BTN_A = 16, BTN_B = 32, BTN_PLUS = 64, BTN_MINUS = 1 << 13, BTN_Y = 1 << 12 };
 
 static uint32_t gHeld, gPressed;
+static int gTouching, gTouchX, gTouchY; // GamePad touchscreen, in 1280x720
 static int gRepeatTimer;
 
 static void pollInput(void) {
@@ -166,6 +167,10 @@ static void pollInput(void) {
         if (v.hold & VPAD_BUTTON_LEFT) vpadHeld |= BTN_LEFT;
         if (v.hold & VPAD_BUTTON_RIGHT) vpadHeld |= BTN_RIGHT;
         if (v.hold & VPAD_BUTTON_A) vpadHeld |= BTN_A;
+        VPADTouchData tp;
+        VPADGetTPCalibratedPointEx(VPAD_CHAN_0, VPAD_TP_1280X720, &tp, &v.tpNormal);
+        if (!tp.touched) gTouching = 0;
+        else if (tp.validity == VPAD_VALID) { gTouching = 1; gTouchX = tp.x; gTouchY = tp.y; }
         if (v.hold & VPAD_BUTTON_B) vpadHeld |= BTN_B;
         if (v.hold & VPAD_BUTTON_PLUS) vpadHeld |= BTN_PLUS;
         if (v.hold & VPAD_BUTTON_Y) vpadHeld |= BTN_Y;
@@ -756,6 +761,42 @@ static int launchGame(const Game *g) {
     return 0;
 }
 
+// ---------------------------------------------------------------- touch and settings
+
+// Swipe to scroll, tap a side case to move to it, tap the middle case to start it
+static void carouselTouch(int *sel) {
+    static int was, startX, startY, stepX, dragged;
+    if (gTouching) {
+        if (!was) { startX = stepX = gTouchX; startY = gTouchY; dragged = 0; }
+        if (abs(gTouchX - startX) > 30 || abs(gTouchY - startY) > 30) dragged = 1;
+        while (gTouchX - stepX > 110) { stepX += 110; if (*sel > 0) (*sel)--; }
+        while (stepX - gTouchX > 110) { stepX -= 110; if (*sel < gGameCount - 1) (*sel)++; }
+    } else if (was && !dragged && startY > 90 && startY < 590) {
+        if (startX < 470) { if (*sel > 0) (*sel)--; }
+        else if (startX > 810) { if (*sel < gGameCount - 1) (*sel)++; }
+        else gPressed |= BTN_A;
+    }
+    was = gTouching;
+}
+
+#define VIEW_FILE SD_ROOT "wiiu/usbloader/view.txt"
+
+static int loadView(void) {
+    FILE *f = fopen(VIEW_FILE, "rb");
+    if (!f) return 0;
+    int c = fgetc(f);
+    fclose(f);
+    return c == '1';
+}
+
+static void saveView(int carousel) {
+    mkdirs(SD_ROOT "wiiu/usbloader");
+    FILE *f = fopen(VIEW_FILE, "wb");
+    if (!f) return;
+    fputc(carousel ? '1' : '0', f);
+    fclose(f);
+}
+
 // ---------------------------------------------------------------- forwarders
 
 static int makeForwarder(const Game *g) {
@@ -871,7 +912,7 @@ int main(int argc, char **argv) {
 
     int sel = 0, top = 0;
     const int rowH = 112, listY = 100, rows = 5;
-    int carousel = 0;
+    int carousel = loadView();
     carouselInit(gGameCount);
     for (int i = 0; i < gGameCount; i++) carouselSetGame(i, gGames[i].id6, gGames[i].icon);
     // Started from a forwarder: go straight to its game
@@ -909,7 +950,11 @@ int main(int argc, char **argv) {
             if (sel < top) top = sel;
             if (sel >= top + rows) top = sel - rows + 1;
 
-            if (gPressed & BTN_MINUS) carousel = !carousel;
+            if (gPressed & BTN_MINUS) {
+                carousel = !carousel;
+                saveView(carousel);
+            }
+            if (carousel && gGameCount) carouselTouch(&sel);
             if ((gPressed & BTN_A) && gGameCount) {
                 carouselStop();
                 if (launchGame(&gGames[sel]) == 0) screen = SCREEN_LAUNCHING;
