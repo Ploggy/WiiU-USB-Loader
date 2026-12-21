@@ -36,7 +36,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define APP_VERSION "v0.7.1" // keep in step with the plugin and the release tag
+#define APP_VERSION "v0.7.2" // keep in step with the plugin and the release tag
 #define USB_GAMES "usb:/wiiu/games"
 #define SD_ROOT   "fs:/vol/external01/"
 #define CACHE_DIR "wiiu/usbloader/cache" // relative to SD root (Mocha takes SD-relative paths)
