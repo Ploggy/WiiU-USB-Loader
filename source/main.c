@@ -843,6 +843,7 @@ int main(int argc, char **argv) {
                 carouselDraw(gRen, sel);
                 const Game *g = &gGames[sel];
                 drawText(gFont, g->problem[0] ? DIM : WHITE, SCREEN_W / 2, 610, 1, 1180, "%s", g->name);
+                if (!g->problem[0]) drawText(gFontSmall, DIM, SCREEN_W / 2, 650, 1, 1180, "ID: %s", g->id6);
                 if (g->problem[0]) drawText(gFontSmall, RED, SCREEN_W / 2, 650, 1, 1180, "%s", g->problem);
                 SDL_RenderPresent(gRen);
                 continue;

@@ -25,6 +25,7 @@ static int gCount;
 static SDL_atomic_t gSel, gQuit;
 static SDL_Thread *gThread;
 
+static void start(void);
 void carouselInit(int count) {
     gCase  = calloc(count ? count : 1, sizeof(Case));
     gCount = gCase ? count : 0;
@@ -36,6 +37,7 @@ void carouselSetGame(int i, const char *id6, SDL_Texture *icon) {
     if (i >= gCount) return;
     snprintf(gCase[i].id, sizeof gCase[i].id, "%s", id6);
     gCase[i].icon = icon;
+    if (i == gCount - 1) start();
 }
 
 static int quitting(void *p, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d) {
@@ -68,32 +70,54 @@ static int fetch(const char *url, const char *path) {
     return code == 404 ? 1 : -1;
 }
 
-// Decodes and shrinks an image here, so scrolling never waits for it
-static int decode(Case *g, const char *path, int front) {
+static void ready(Case *g, SDL_Surface *img) {
+    g->ready = img;
+    g->front = img->w < img->h; // a full wrap is wider than it is tall
+    SDL_AtomicSet(&g->state, 1);
+}
+
+// Decodes and shrinks an image once, and saves the result so later launches only have to read it
+static int decode(Case *g, const char *path) {
     SDL_Surface *img = IMG_Load(path);
     if (!img) return 0;
     SDL_Surface *src = SDL_ConvertSurfaceFormat(img, SDL_PIXELFORMAT_RGBA32, 0);
     SDL_FreeSurface(img);
     if (!src) return 0;
-    int maxW = front ? 512 : 1024;
+    int maxW = src->w < src->h ? 512 : 1024;
     if (src->w > maxW) {
         SDL_Surface *out = SDL_CreateRGBSurfaceWithFormat(0, maxW, src->h * maxW / src->w, 32, SDL_PIXELFORMAT_RGBA32);
         if (out && !SDL_SoftStretchLinear(src, NULL, out, NULL)) { SDL_FreeSurface(src); src = out; }
         else SDL_FreeSurface(out);
     }
-    g->ready = src;
-    g->front = front;
-    SDL_AtomicSet(&g->state, 1);
+    SDL_Surface *small = SDL_ConvertSurfaceFormat(src, SDL_PIXELFORMAT_RGB24, 0);
+    SDL_FreeSurface(src);
+    if (!small) return 0;
+    char bmp[200], tmp[210];
+    snprintf(bmp, sizeof bmp, COVERS "/%s.bmp", g->id);
+    snprintf(tmp, sizeof tmp, "%s.tmp", bmp);
+    if (SDL_SaveBMP(small, tmp) || rename(tmp, bmp)) remove(tmp);
+    ready(g, small);
     return 1;
 }
 
 static void getCover(Case *g) {
-    char path[200], front[200], url[200], alt[8];
+    char path[200], front[200], url[200], alt[8], four[8], alt4[8], none[200];
     struct stat st;
+    snprintf(path, sizeof path, COVERS "/%s.bmp", g->id);
+    SDL_Surface *saved = SDL_LoadBMP(path);
+    if (saved) { ready(g, saved); return; }
+    snprintf(four, sizeof four, "%.4s", g->id);
+    // Art already on the card, including files added by hand under the 6 or 4 character ID
+    const char *names[] = {g->id, four}, *ends[] = {"-hq", "-f2", ""};
+    for (int n = 0; n < 2 && g->id[0]; n++)
+        for (int e = 0; e < 3; e++) {
+            snprintf(path, sizeof path, COVERS "/%s%s.jpg", names[n], ends[e]);
+            if (!stat(path, &st) && decode(g, path)) return;
+        }
+    snprintf(none, sizeof none, COVERS "/%s.none", g->id);
+    if (!stat(none, &st)) { SDL_AtomicSet(&g->state, 2); return; } // searched before, nothing there
     snprintf(path, sizeof path, COVERS "/%s-hq.jpg", g->id);
     snprintf(front, sizeof front, COVERS "/%s-f2.jpg", g->id);
-    if (!stat(path, &st)) { if (decode(g, path, 0)) return; remove(path); }
-    if (!stat(front, &st)) { if (decode(g, front, 1)) return; remove(front); }
     const char *region = "EN";
     switch (g->id[0] ? g->id[3] : 0) {
         case 'E': region = "US"; break;
@@ -106,19 +130,21 @@ static void getCover(Case *g) {
     // The same game's ID in the other main region, in case only that one has art
     snprintf(alt, sizeof alt, "%s", g->id);
     if (alt[0]) alt[3] = alt[3] == 'E' ? 'P' : 'E';
-    const char *ids[] = {g->id, alt};
+    snprintf(alt4, sizeof alt4, "%.4s", alt);
+    // eShop games are listed under 4 characters
+    const char *ids[] = {g->id, alt, four, alt4};
     const char *try[] = {region, "US", "EN", "JA", "FR", "DE", "ES", "IT", "AU"};
     const char *size[] = {"coverfullHQ", "coverfull", "coverHQ", "coverM", "cover"};
     for (int full = 1; full >= 0; full--)
-        for (int n = 0; n < 2 && g->id[0]; n++)
-            for (int i = 0; i < 9; i++)
+        for (int n = 0; n < 4 && g->id[0]; n++)
+            for (int i = 0; i < (n < 2 ? 9 : 3); i++)
                 for (int k = full ? 0 : 2; k < (full ? 2 : 5); k++) {
                     if (SDL_AtomicGet(&gQuit)) return;
                     snprintf(url, sizeof url, "http://art.gametdb.com/wiiu/%s/%s/%s.jpg", size[k], try[i], ids[n]);
                     const char *file = full ? path : front;
                     int r = fetch(url, file);
                     if (r == 0) {
-                        if (decode(g, file, !full)) return;
+                        if (decode(g, file)) return;
                         WHBLogPrintf("[covers] couldn't decode %s", url);
                         remove(file);
                     } else if (r < 0) {
@@ -129,7 +155,16 @@ static void getCover(Case *g) {
                     }
                 }
     WHBLogPrintf("[covers] no art found for '%s'", g->id);
+    FILE *mark = g->id[0] ? fopen(none, "wb") : NULL;
+    if (mark) fclose(mark);
     SDL_AtomicSet(&g->state, 2);
+}
+
+static int worker(void *unused);
+static void start(void) {
+    if (gThread) return;
+    SDL_AtomicSet(&gQuit, 0);
+    gThread = SDL_CreateThread(worker, "covers", NULL);
 }
 
 static int worker(void *unused) {
@@ -261,10 +296,7 @@ void carouselDraw(SDL_Renderer *ren, int sel) {
     static SDL_Texture *big;
     if (!gCount) return;
     SDL_AtomicSet(&gSel, sel);
-    if (!gThread) {
-        SDL_AtomicSet(&gQuit, 0);
-        gThread = SDL_CreateThread(worker, "covers", NULL);
-    }
+    start();
     upload(ren, sel);
     if (!big) big = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, 2560, 1440);
     if (!big) return;
