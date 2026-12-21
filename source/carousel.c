@@ -226,13 +226,43 @@ static void face(SDL_Renderer *ren, SDL_Texture *tex, float u0, float u1, const 
     SDL_RenderGeometry(ren, tex, v, (N + 1) * (M + 1), idx, n);
 }
 
+// A band round the opening side, following the rounded corners of the front and back
+static void rimBand(SDL_Renderer *ren, float W, float H, float R, float z0, float z1,
+                    float yaw, float cx, float cz, SDL_Color col) {
+    enum { K = 12, ROWS = 2 * K + 2 };
+    SDL_Vertex v[ROWS * 2];
+    int idx[(ROWS - 1) * 6], n = 0;
+    float c = cosf(yaw), s = sinf(yaw);
+    if (c * (W * c + cx) - s * (-W * s + cz) >= 0) return; // facing away
+    for (int j = 0; j < ROWS; j++) {
+        // evenly spaced angles round each corner, so the curve stays smooth
+        int top     = j <= K;
+        float a     = 1.5707963f * (top ? j : ROWS - 1 - j) / K;
+        float x     = W - R + R * sinf(a);
+        float y     = (top ? 1 : -1) * (H / 2 - R + R * cosf(a));
+        for (int i = 0; i < 2; i++) {
+            float z = i ? z1 : z0;
+            float X = x * c + z * s + cx, Z = -x * s + z * c + cz;
+            SDL_Vertex *p = &v[j * 2 + i];
+            p->position.x = 2 * (640 + 1000 * X / Z);
+            p->position.y = 2 * (350 - 1000 * y / Z);
+            p->color      = col;
+            p->tex_coord.x = p->tex_coord.y = 0;
+        }
+    }
+    for (int j = 0; j < ROWS - 1; j++) {
+        int a = j * 2, q[] = {a, a + 1, a + 2, a + 1, a + 3, a + 2};
+        for (int k = 0; k < 6; k++) idx[n++] = q[k];
+    }
+    SDL_RenderGeometry(ren, NULL, v, ROWS * 2, idx, n);
+}
+
 // A translucent blue Wii U case with the paper sleeve set into it
 static void drawCase(SDL_Renderer *ren, const Case *g, float yaw, float x, float z) {
     const float W = 0.36f, H = 1.02f, D = 0.038f, S = 0.025f, R = 0.035f, M = 0.012f;
     const float front[] = {-W, H / 2, -D}, fr[] = {2 * W, 0, 0};
     const float spine[] = {-W, H / 2, D}, sr[] = {0, 0, -2 * D};
     const float back[] = {W, H / 2, D}, br[] = {-2 * W, 0, 0};
-    const float edge[] = {W, H / 2, -D}, er[] = {0, 0, 2 * D};
     const float fa[] = {-W + M / 2, H / 2 - M, -D}, ar[] = {2 * W - M * 1.5f, 0, 0};
     const float ba[] = {W - M, H / 2 - M, D}, bar[] = {-2 * W + M * 1.5f, 0, 0};
     const float sa[] = {-W, H / 2 - M, D};
@@ -243,10 +273,19 @@ static void drawCase(SDL_Renderer *ren, const Case *g, float yaw, float x, float
     face(ren, NULL, 0, 1, front, fr, H, yaw, x, z, shell, 0, R);
     face(ren, NULL, 0, 1, spine, sr, H, yaw, x, z, rim, 0, 0);
     face(ren, NULL, 0, 1, back, br, H, yaw, x, z, shell, R, 0);
-    const float e[] = {W - R / 3, H / 2 - R / 3, -D}, m[] = {W - R / 3, H / 2 - R / 3, -0.004f};
-    face(ren, NULL, 0, 1, e, er, H - R * 2 / 3, yaw, x, z, rim, 0, 0);
-    const float mr[] = {0, 0, 0.008f};
-    face(ren, NULL, 0, 1, m, mr, H - R * 2 / 3, yaw, x, z, seam, 0, 0); // where the case opens
+    rimBand(ren, W, H, R, -D, D, yaw, x, z, rim);
+    rimBand(ren, W, H, R, -0.004f, 0.004f, yaw, x, z, seam); // where the case opens
+
+    // The recess in the middle of that side: shadowed walls, a floor, and a lit lower lip
+    SDL_Color shadow = {18, 72, 122, 255}, hollow = {32, 108, 168, 255}, lip = {140, 216, 250, 255};
+    const float top = H * 0.32f, len = H * 0.64f, half = D * 0.62f;
+    const float o0[] = {W, top, -half}, r0[] = {0, 0, 2 * half};
+    const float o1[] = {W, top - 0.014f, -half + 0.004f}, r1[] = {0, 0, 2 * half - 0.008f};
+    const float o2[] = {W, top - len, -half}, o3[] = {W, top, -0.003f}, r3[] = {0, 0, 0.006f};
+    face(ren, NULL, 0, 1, o0, r0, len, yaw, x, z, shadow, 0.012f, 0.012f);
+    face(ren, NULL, 0, 1, o1, r1, len - 0.018f, yaw, x, z, hollow, 0.008f, 0.008f);
+    face(ren, NULL, 0, 1, o2, r0, 0.006f, yaw, x, z, lip, 0, 0);
+    face(ren, NULL, 0, 1, o3, r3, len, yaw, x, z, seam, 0, 0);
 
     if (full) {
         face(ren, full, 0.5f + S, 1, fa, ar, H - 2 * M, yaw, x, z, lit, 0, R / 2);
