@@ -67,7 +67,7 @@ usb:/wiiu/wua/
 ```
 
 A WUA holds the base game and, if you added them in Cemu, its update and DLC; all are used automatically. FAT32 can't
-hold files of 4 GiB or more, so bigger ones are split into chunks. `tools/split-wua.py` (Python 3.6+) copies and splits
+hold files of 4 GiB or more, so bigger ones are split into chunks. [`tools/split-wua.py`](tools/split-wua.py) (Python 3.6+) copies and splits
 them for you: `python split-wua.py "Breath of the Wild.wua" E:\`
 
 ## Usage
