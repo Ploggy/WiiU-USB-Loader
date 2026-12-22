@@ -138,13 +138,107 @@ static void fillRect(int x, int y, int w, int h, Uint8 r, Uint8 g, Uint8 b) {
     SDL_RenderFillRect(gRen, &rc);
 }
 
+// ---- button icons for the hint bar, drawn from shapes
+
+// A circle, or a pill when cx0 and cx1 differ, with a soft one-pixel edge so it doesn't look jagged
+static void fillStadium(float cx0, float cx1, float cy, float r, SDL_Color c) {
+    enum { N = 24, P = 2 * (N + 1) };
+    SDL_Vertex v[1 + 2 * P];
+    int idx[P * 9];
+    int n = 0;
+    SDL_Color clear = c;
+    clear.a = 0;
+    v[0] = (SDL_Vertex){{(cx0 + cx1) / 2, cy}, c, {0, 0}};
+    for (int i = 0; i < P; i++) {
+        int k    = i % (N + 1);
+        float a  = (i <= N ? -1.5707963f : 1.5707963f) + 3.1415927f * k / N;
+        float cx = i <= N ? cx1 : cx0, co = cosf(a), si = sinf(a);
+        v[1 + i]     = (SDL_Vertex){{cx + (r - 0.7f) * co, cy + (r - 0.7f) * si}, c, {0, 0}};
+        v[1 + P + i] = (SDL_Vertex){{cx + (r + 0.7f) * co, cy + (r + 0.7f) * si}, clear, {0, 0}};
+    }
+    for (int i = 0; i < P; i++) {
+        int j = (i + 1) % P, in0 = 1 + i, in1 = 1 + j, out0 = 1 + P + i, out1 = 1 + P + j;
+        int q[] = {0, in0, in1, in0, out0, in1, in1, out0, out1};
+        for (int k = 0; k < 9; k++) idx[n++] = q[k];
+    }
+    SDL_BlendMode old;
+    SDL_GetRenderDrawBlendMode(gRen, &old);
+    SDL_SetRenderDrawBlendMode(gRen, SDL_BLENDMODE_BLEND);
+    SDL_RenderGeometry(gRen, NULL, v, 1 + 2 * P, idx, n);
+    SDL_SetRenderDrawBlendMode(gRen, old);
+}
+
+static void fillCircle(float cx, float cy, float r, SDL_Color c) { fillStadium(cx, cx, cy, r, c); }
+
+static void fillTriangle(SDL_FPoint a, SDL_FPoint b, SDL_FPoint c, SDL_Color col) {
+    SDL_Vertex v[3] = {{a, col, {0, 0}}, {b, col, {0, 0}}, {c, col, {0, 0}}};
+    SDL_RenderGeometry(gRen, NULL, v, 3, NULL, 0);
+}
+
+static void rect(int x, int y, int w, int h, SDL_Color c) { fillRect(x, y, w, h, c.r, c.g, c.b); }
+
+// Draws the icon named between { } at x, centred on cy. Returns its width.
+static int drawIcon(const char *name, int x, int cy) {
+    const SDL_Color face = {222, 228, 238, 255}, ink = {30, 38, 52, 255};
+    if (!strcmp(name, "-") || !strcmp(name, "+")) {
+        fillStadium(x + 11, x + 29, cy, 11, face);
+        rect(x + 13, cy - 2, 14, 4, ink);
+        if (name[0] == '+') rect(x + 18, cy - 7, 4, 14, ink);
+        return 40;
+    }
+    if (!strcmp(name, "HOME")) {
+        fillCircle(x + 15, cy, 15, face);
+        fillTriangle((SDL_FPoint){x + 15, cy - 10}, (SDL_FPoint){x + 5, cy}, (SDL_FPoint){x + 25, cy}, ink);
+        rect(x + 9, cy, 12, 9, ink);
+        rect(x + 13, cy + 3, 4, 6, face);
+        return 30;
+    }
+    if (!strcmp(name, "DPAD") || !strcmp(name, "LR")) {
+        SDL_Color on = face, off = {95, 100, 110, 255};
+        rect(x + 10, cy - 15, 10, 30, name[0] == 'D' ? on : off);
+        rect(x, cy - 5, 30, 10, on);
+        return 30;
+    }
+    char letter[2] = {name[0], 0}; // A, B, X or Y
+    fillCircle(x + 15, cy, 15, face);
+    drawText(gFontSmall, ink, x + 15, cy - TTF_FontHeight(gFontSmall) / 2, 1, 0, "%s", letter);
+    return 30;
+}
+
+// Hint text with icons: "{A} Start    {-} Change view". Names: A B X Y + - HOME DPAD LR
+static void drawHint(const char *hint) {
+    int x = 40, cy = SCREEN_H - 28;
+    while (*hint) {
+        if (*hint == '{') {
+            char name[8] = {0};
+            const char *end = strchr(hint, '}');
+            if (end && end - hint - 1 < (int) sizeof name) {
+                memcpy(name, hint + 1, end - hint - 1);
+                x += drawIcon(name, x, cy) + 10;
+                hint = end + 1;
+                continue;
+            }
+        }
+        char part[128];
+        size_t n = strcspn(hint + 1, "{") + 1;
+        if (n >= sizeof part) n = sizeof part - 1;
+        memcpy(part, hint, n);
+        part[n] = 0;
+        drawText(gFontSmall, GREY, x, SCREEN_H - 44, 0, 0, "%s", part);
+        int w = 0;
+        TTF_SizeUTF8(gFontSmall, part, &w, NULL);
+        x += w;
+        hint += n;
+    }
+}
+
 static void drawFrame(const char *hint) {
     fillRect(0, 0, SCREEN_W, SCREEN_H, 18, 22, 30);
     fillRect(0, 0, SCREEN_W, 80, 30, 38, 52);
     drawText(gFontBig, WHITE, 40, 16, 0, 0, "WiiU USB Loader");
     drawText(gFontSmall, GREY, SCREEN_W - 40, 30, 2, 0, "games from usb:/wiiu/games  -  " APP_VERSION);
     fillRect(0, SCREEN_H - 56, SCREEN_W, 56, 30, 38, 52);
-    if (hint) drawText(gFontSmall, GREY, 40, SCREEN_H - 44, 0, 0, "%s", hint);
+    if (hint) drawHint(hint);
 }
 
 // ---------------------------------------------------------------- input (VPAD + Wii Remote/Pro/Classic via KPAD)
@@ -969,7 +1063,7 @@ int main(int argc, char **argv) {
             }
 
             if (carousel && gGameCount) {
-                drawFrame("Left/Right: choose    A: start    Y: add to menu    -: list    HOME: exit");
+                drawFrame("{LR} Choose    {A} Start    {Y} Add to Wii U Menu    {-} List view    {HOME} Exit");
                 carouselDraw(gRen, sel);
                 const Game *g = &gGames[sel];
                 drawText(gFont, g->problem[0] ? DIM : WHITE, SCREEN_W / 2, 610, 1, 1180, "%s", g->name);
@@ -979,7 +1073,7 @@ int main(int argc, char **argv) {
                 continue;
             }
 
-            drawFrame("D-Pad: choose    A: start    Y: add to menu    -: covers    HOME: exit");
+            drawFrame("{DPAD} Choose    {A} Start    {Y} Add to Wii U Menu    {-} Cover view    {HOME} Exit");
             if (gPluginLoaded == 0) drawText(gFontSmall, RED, SCREEN_W - 40, SCREEN_H - 44, 2, 0, "WiiU USB Loader plugin not installed");
             else if (gPluginLoaded == 1) drawText(gFontSmall, GREEN, SCREEN_W - 40, SCREEN_H - 44, 2, 0, "Plugin installed");
             if (!gGameCount) {
@@ -1005,7 +1099,7 @@ int main(int argc, char **argv) {
             if (gGameCount > rows) drawText(gFontSmall, GREY, SCREEN_W - 40, 100, 2, 0, "%d / %d", sel + 1, gGameCount);
         } else if (screen == SCREEN_ERROR) {
             if (!fatalError && (gPressed & (BTN_B | BTN_A))) { screen = SCREEN_LIST; continue; }
-            drawFrame(fatalError ? "HOME: exit" : "B: back    HOME: exit");
+            drawFrame(fatalError ? "{HOME} Exit" : "{B} Back    {HOME} Exit");
             drawText(gFont, gNotice ? GREEN : RED, SCREEN_W / 2, 270, 1, 1180, "%s", gError[0]);
             drawText(gFontSmall, WHITE, SCREEN_W / 2, 340, 1, 1180, "%s", gError[1]);
         } else { // SCREEN_LAUNCHING: wait for the system to close this app
