@@ -31,19 +31,23 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <malloc.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/iosupport.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
-#define APP_VERSION "v0.8.0" // keep in step with the plugin and the release tag
+#define APP_VERSION "v0.8.1" // keep in step with the plugin and the release tag
 #define USB_GAMES "usb:/wiiu/games"
 #define USB_WUA   "usb:/wiiu/wua"
 #define SD_ROOT   "fs:/vol/external01/"
 #define CACHE_DIR "wiiu/usbloader/cache" // relative to SD root (Mocha takes SD-relative paths)
+#define USB_CACHE "usb:/" CACHE_DIR       // a WUA's unpacked code, read by the Mocha fork through a map (sendCodeMap)
 #define PENDING   SD_ROOT "wiiu/usbloader/pending.txt"
 
 #define SCREEN_W 1280
@@ -65,6 +69,23 @@ typedef struct __attribute((packed)) {
     uint32_t default_stack_size[3], default_redzone_size[3], exception_stack_size[3];
     uint32_t sdk_version; // app.xml <sdk_version> (decimal)
 } USBLDRCosValues;
+
+// Sent before USBLDRCodeDirInfo: where the code files lie on the USB drive, so the Mocha fork reads them from there and
+// nothing is copied to the SD card. Same definitions as in the fork's mcp_loadfile.c, see there for the reply.
+#define IPC_CUSTOM_USBLDR_SET_CODE_MAP 0xE1
+#define USBLDR_MAP_MAGIC   0x4D415031 // "MAP1"
+#define USBLDR_MAP_CODEDIR "@usb"     // as codeDir: use the map instead of a folder on the SD card
+typedef struct __attribute((packed)) {
+    uint32_t magic, sectorSize, fileCount, extentCount;
+    char device[16]; // "/dev/usb01"
+} USBLDRMapHeader; // then fileCount USBLDRMapFile, then extentCount USBLDRMapExtent
+typedef struct __attribute((packed)) {
+    char name[64];
+    uint32_t size, firstExtent, extentCount;
+} USBLDRMapFile;
+typedef struct __attribute((packed)) {
+    uint32_t fileOffset, sector, sectors; // fileOffset in bytes, sector from the start of the drive
+} USBLDRMapExtent;
 
 #define LOG(FMT, ...) WHBLogPrintf("[usbloadiine] " FMT, ##__VA_ARGS__)
 
@@ -221,16 +242,16 @@ static void pollInput(void) {
 
 // ---------------------------------------------------------------- small helpers
 
-static int mkdirs(const char *path) { // mkdir -p, for paths under SD_ROOT
+static int mkdirs(const char *path) { // mkdir -p, for paths under SD_ROOT or usb:/
     char tmp[512];
     snprintf(tmp, sizeof tmp, "%s", path);
-    for (char *p = tmp + strlen(SD_ROOT); *p; p++) {
+    for (char *p = tmp + (strncmp(tmp, "usb:/", 5) == 0 ? 5 : strlen(SD_ROOT)); *p; p++) {
         if (*p == '/') { *p = 0; mkdir(tmp, 0777); *p = '/'; }
     }
     return (mkdir(tmp, 0777) == 0 || errno == EEXIST) ? 0 : -1;
 }
 
-// rm -rf, for our own folders on the SD card. Returns the number of files removed.
+// rm -rf, for our own folders on the SD card and the USB drive. Returns the number of files removed.
 static int rmTree(const char *path) {
     int n  = 0;
     DIR *d = opendir(path);
@@ -777,7 +798,141 @@ static void drawProgress(const Game *g, const char *what, uint64_t done, uint64_
     SDL_RenderPresent(gRen);
 }
 
-// Copies code/ to the SD card and reads cos.xml's argstr for the .rpx. The cache folder is emptied first on every
+static uint32_t fnv(uint32_t h, const uint8_t *p, size_t n) {
+    while (n--) h = (h ^ *p++) * 0x01000193;
+    return h;
+}
+
+// Sends the Mocha fork the place of every .rpx and .rpl on the USB drive (USBLDRMapHeader). It reads parts of each file
+// through that map while the drive is mounted here, like it will while the plugin has it mounted, and its checksums
+// must match what libfat reads. Returns 0 if the code can be read from the drive; otherwise it has to be copied (also
+// with an older Mocha fork, which ignores the command).
+#define MAP_MAX_FILES   64
+#define MAP_MAX_EXTENTS 512
+static int sendCodeMap(const CodeList *l) {
+    static struct {
+        uint32_t command;
+        USBLDRMapHeader h;
+        uint8_t rest[MAP_MAX_FILES * sizeof(USBLDRMapFile) + MAP_MAX_EXTENTS * sizeof(USBLDRMapExtent)];
+    } __attribute__((packed, aligned(0x40))) in;
+    static uint32_t out[(4 + 4 * MAP_MAX_FILES + 63) / 64 * 16] __attribute__((aligned(0x40)));
+    static uint32_t sums[MAP_MAX_FILES];
+    static FAT_EXTENT ext[MAP_MAX_EXTENTS];
+    static USBLDRMapExtent mapExt[MAP_MAX_EXTENTS];
+    static uint8_t sector[4096];
+    OSTime t0 = OSGetTime();
+    memset(&in, 0, sizeof in);
+    memset(out, 0, sizeof out);
+    in.command       = IPC_CUSTOM_USBLDR_SET_CODE_MAP;
+    in.h.magic       = USBLDR_MAP_MAGIC;
+    in.h.sectorSize  = usbDiscSectorSize();
+    snprintf(in.h.device, sizeof in.h.device, "%s", usbDiscDevicePath());
+    USBLDRMapFile *files = (USBLDRMapFile *) in.rest;
+    uint32_t ss = in.h.sectorSize, nf = 0, ne = 0;
+
+    for (int i = 0; i < l->n; i++) {
+        const CodeEntry *c = &l->e[i];
+        size_t len         = strlen(c->name);
+        if (len < 5 || (strcasecmp(c->name + len - 4, ".rpx") != 0 && strcasecmp(c->name + len - 4, ".rpl") != 0)) continue;
+        if (len >= sizeof files->name || nf == MAP_MAX_FILES || c->size == 0 || c->size > 0x40000000) {
+            LOG("code map: %s doesn't fit, copying instead", c->name);
+            return -1;
+        }
+        char path[768];
+        snprintf(path, sizeof path, "%s/%s", c->dir, c->name);
+        FILE *f = fopen(path, "rb");
+        if (!f) return -1;
+        __handle *h   = __get_handle(fileno(f));
+        uint32_t bps  = 0;
+        int n         = h ? fatFileExtents(h->fileStruct, ext, MAP_MAX_EXTENTS - ne, &bps, NULL) : -1;
+        uint32_t sum  = 0x811C9DC5;
+        int ok        = n > 0 && bps == ss;
+        for (int k = 0; ok && k <= n; k++) {
+            uint32_t pos = k < n ? (uint32_t) ext[k].fileOffset : (uint32_t) (c->size - 1) / ss * ss;
+            size_t want  = c->size - pos < ss ? (size_t) (c->size - pos) : ss;
+            ok           = fseek(f, (long) pos, SEEK_SET) == 0 && fread(sector, 1, want, f) == want;
+            if (ok) sum = fnv(sum, sector, want);
+        }
+        fclose(f);
+        if (!ok) {
+            LOG("code map: can't map %s (%d extents, %lu-byte sectors), copying instead", c->name, n, (unsigned long) bps);
+            return -1;
+        }
+        snprintf(files[nf].name, sizeof files[nf].name, "%s", c->name);
+        files[nf].size        = (uint32_t) c->size;
+        files[nf].firstExtent = ne;
+        files[nf].extentCount = (uint32_t) n;
+        for (int k = 0; k < n; k++, ne++)
+            mapExt[ne] = (USBLDRMapExtent){(uint32_t) ext[k].fileOffset, (uint32_t) ext[k].sector, (uint32_t) ext[k].sectors};
+        sums[nf++] = sum;
+    }
+    if (nf == 0) return -1;
+    in.h.fileCount   = nf;
+    in.h.extentCount = ne;
+    memcpy(in.rest + nf * sizeof(USBLDRMapFile), mapExt, ne * sizeof(USBLDRMapExtent));
+
+    int fd = IOS_Open("/dev/mcp", (IOSOpenMode) 0);
+    if (fd < 0) return -1;
+    uint32_t size = 4 + sizeof in.h + nf * sizeof(USBLDRMapFile) + ne * sizeof(USBLDRMapExtent);
+    int res       = IOS_Ioctl(fd, 100, &in, size, out, 4 + 4 * nf);
+    IOS_Close(fd);
+    int ok = res == 0 && out[0] == USBLDR_MAP_MAGIC;
+    for (uint32_t i = 0; ok && i < nf; i++) {
+        if (out[1 + i] == sums[i]) continue;
+        LOG("code map: checksum of %s differs", files[i].name);
+        ok = 0;
+    }
+    LOG("code map: %lu files, %lu extents, %s, %llu ms: %s (%d)", (unsigned long) nf, (unsigned long) ne, in.h.device,
+        (unsigned long long) OSTicksToMilliseconds(OSGetTime() - t0), ok ? "ok" : "not usable, copying instead", res);
+    return ok ? 0 : -1;
+}
+
+// Unpacks a WUA's .rpx and .rpl files to the temporary folder on the USB drive and sends their map to the Mocha fork.
+// Returns 0 if the code can be read from there. Otherwise the folder is removed again and the code goes to the SD card.
+static int unpackToUsb(const Game *g, CodeList *l, void *buf, size_t bufSize) {
+    struct statvfs vfs;
+    if (statvfs("usb:/", &vfs) != 0 || (uint64_t) vfs.f_bfree * vfs.f_frsize < l->total + 64 * 1024 * 1024) {
+        LOG("USB temp folder: not enough free space on the drive");
+        return -1;
+    }
+    OSTime t0 = OSGetTime();
+    drawProgress(g, "Unpacking game code to the USB drive...", 0, l->total);
+    if (mkdirs(USB_CACHE) != 0) {
+        LOG("USB temp folder: can't create it (errno %d)", errno);
+        return -1;
+    }
+    OSTime t1     = OSGetTime(); // creating the folder includes the search for free space on the drive
+    uint64_t done = 0;
+    int ok        = 1;
+    for (int i = 0; i < l->n && ok; i++) {
+        CodeEntry *e = &l->e[i];
+        size_t len   = strlen(e->name);
+        if (len < 5 || (strcasecmp(e->name + len - 4, ".rpx") != 0 && strcasecmp(e->name + len - 4, ".rpl") != 0)) continue;
+        char path[768];
+        snprintf(path, sizeof path, USB_CACHE "/%s", e->name);
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666); // not stdio: whole 1 MiB blocks go to the drive in one request
+        ok     = fd >= 0;
+        for (uint64_t o = 0; ok && o < e->size;) {
+            int64_t r = wuaRead(gWua, e->node, o, buf, bufSize);
+            ok        = r > 0 && write(fd, buf, (size_t) r) == (ssize_t) r;
+            if (!ok) break;
+            o += (uint64_t) r;
+            done += (uint64_t) r;
+            drawProgress(g, "Unpacking game code to the USB drive...", done, l->total);
+        }
+        if (fd >= 0 && close(fd) != 0) ok = 0; // closing writes the driver's cache to the drive
+        e->dir = USB_CACHE;
+        if (!ok) LOG("USB temp folder: writing %s failed (errno %d)", e->name, errno);
+    }
+    LOG("USB temp folder: created in %llu ms, %llu bytes in %llu ms", (unsigned long long) OSTicksToMilliseconds(t1 - t0),
+        (unsigned long long) done, (unsigned long long) OSTicksToMilliseconds(OSGetTime() - t1));
+    if (ok && sendCodeMap(l) == 0) return 0;
+    rmTree(USB_CACHE);
+    return -1;
+}
+
+// Copies code/ to the SD card (unless it can be read from the USB drive, sendCodeMap) and reads cos.xml's argstr for
+// the .rpx. The cache folder is emptied first on every
 // launch, so only the game being started has code on the SD card (the files must stay while it runs: games load
 // some .rpl files later, e.g. MK8's mvplayer-gui). With an update, update/code/ is merged over code/ (same file name:
 // the update's wins).
@@ -790,8 +945,8 @@ static int prepareCode(const Game *g, char *rpx, size_t rpxSize, char *cacheRel,
     else snprintf(cacheRel, cacheRelSize, CACHE_DIR "/%s/code", g->id);
     snprintf(cacheAbs, sizeof cacheAbs, SD_ROOT "%s", cacheRel);
     int removed = rmTree(SD_ROOT CACHE_DIR);
-    LOG("cache: removed %d old files", removed);
-    if (mkdirs(cacheAbs) != 0) return fail("Can't create the code cache on the SD card", "%s (errno %d)", cacheAbs, errno);
+    int removedUsb = rmTree(USB_CACHE);
+    LOG("cache: removed %d old files from the SD card, %d from the USB drive", removed, removedUsb);
 
     // cos.xml <argstr> names the main .rpx; fall back to the only/first .rpx in code/.
     // Its memory values go to the Mocha fork with the code dir.
@@ -863,9 +1018,30 @@ static int prepareCode(const Game *g, char *rpx, size_t rpxSize, char *cacheRel,
     }
     if (!found) { free(l.e); return fail("No main .rpx in the game's code/ folder", "cos.xml names \"%s\"", rpx); }
 
+    // A folder game's code can be read from the USB drive as it is; a WUA's is compressed and is unpacked to a temporary
+    // folder there. The SD card is the fallback for both.
+    if (!g->isWua && sendCodeMap(&l) == 0) {
+        LOG("code/: %d files (%d from update v%s), read from the USB drive, rpx %s", l.n, l.fromUpdate, g->hasUpdate ? g->updVer : "-", rpx);
+        snprintf(cacheRel, cacheRelSize, "%s", USBLDR_MAP_CODEDIR);
+        free(l.e);
+        return 0;
+    }
     size_t bufSize = 1024 * 1024;
     void *buf      = memalign(0x40, bufSize);
     if (!buf) { free(l.e); return fail("Out of memory", "copy buffer"); }
+    if (g->isWua && unpackToUsb(g, &l, buf, bufSize) == 0) {
+        LOG("code/: %d files (%d from update v%s), unpacked to the USB drive, rpx %s", l.n, l.fromUpdate, g->hasUpdate ? g->updVer : "-", rpx);
+        snprintf(cacheRel, cacheRelSize, "%s", USBLDR_MAP_CODEDIR);
+        free(buf);
+        free(l.e);
+        return 0;
+    }
+    if (mkdirs(cacheAbs) != 0) {
+        free(buf);
+        free(l.e);
+        return fail("Can't create the code cache on the SD card", "%s (errno %d)", cacheAbs, errno);
+    }
+
     uint64_t done = 0;
     int ret       = 0;
     OSTime t0     = OSGetTime();

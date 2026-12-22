@@ -17,16 +17,21 @@ All three are needed, and a change often spans more than one. Keep the version t
 1. The app lists games in `usb:/wiiu/games/<folder>/` (each has `code/ content/ meta/`, optionally `update/` and `dlc/` with the same layout).
    It also lists `.wua` archives (Cemu's ZArchive) in `usb:/wiiu/wua/`: a file, or a folder `Game.wua/` of chunks `00`,
    `01`, ... The archive's root has one folder per title, `<title id>_v<version>` (base, update, DLC).
-2. On launch it empties `sd:/wiiu/usbloader/cache/`, then copies `code/` there, with `update/code/` merged over it (same file name: the update wins). The cache must stay while the game runs: games load some `.rpl` files later (MK8's mvplayer-gui).
-3. It reads the game's `cos.xml` memory values and sends them, with the cache path and `.rpx` name, to the Mocha fork (IPC command `0xE0`, payload starts with magic `COS1`).
+2. On launch it empties `wiiu/usbloader/cache/` on the SD card and the USB drive, then lists `code/` with `update/code/` merged over it (same file name: the update wins). Where the code is read from:
+   - Folder game: straight from its files on the USB drive. `sendCodeMap` sends the Mocha fork the sectors of every `.rpx` and `.rpl` (IPC command `0xE1`). The fork reads parts of each file through that map and returns checksums, which must match what libfat reads.
+   - WUA: `unpackToUsb` unpacks the `.rpx` and `.rpl` files to `usb:/wiiu/usbloader/cache/`, then does the same with those.
+   - Fallback for both (older fork, no free space, any error): copied to `sd:/wiiu/usbloader/cache/`.
+
+   The files must stay while the game runs: games load some `.rpl` files after the start.
+3. It reads the game's `cos.xml` memory values and sends them, with the cache path on the SD card (or `@usb`: use the map) and `.rpx` name, to the Mocha fork (IPC command `0xE0`, payload starts with magic `COS1`).
 4. It writes `sd:/wiiu/usbloader/pending.txt` (line 1: game folder or archive name, line 2: title id, line 3: options;
    see `launchGame`: `wua=<base title folder>` marks a WUA) and launches Daily Log.
-5. The Mocha fork serves the game's `.rpx` and `.rpl` files from the cache instead of Daily Log's code, and gives the process the game's memory layout and SDK version.
+5. The Mocha fork serves the game's `.rpx` and `.rpl` files from there instead of Daily Log's code, and gives the process the game's memory layout and SDK version.
 6. The plugin sees `pending.txt` at app start, deletes it, mounts the USB drive and redirects `/vol/content` (update on top), DLC and `/vol/save` (to `sd:/wiiu/usbloader/saves/<id>`) through Aroma's ContentRedirectionModule.
 
 ## Code layout
 
-- `source/main.c`: UI (SDL2), game scan, code cache, cos.xml parsing, Mocha IPC, launch.
+- `source/main.c`: UI (SDL2), game scan, code map and cache, cos.xml parsing, Mocha IPC, launch.
 - `source/usb_disc.*`, `usb_partition.*`: libfat disc interface over libmocha's raw USB access, and MBR partition lookup. The plugin has identical copies: change both.
 - `wua/`: the WUA reader. `wua.c` (format, zstd, block cache; no allocation after open), `wua_source.c` (chunks as one
   file), `fat_direct.c` (jumps read straight from the sectors: libfat's seek walks the cluster chain, ~40 ms each),
@@ -72,6 +77,9 @@ There is no emulator path; test on real hardware running Aroma.
   directory index: libfat now keeps a name index per directory (`libfat/README.md`). The plugin mounts with a 1 MB
   cache (`usbMountFat(..., 32)`), the app with 256 KB.
 - Folder names up to 254 characters work (libfat's limit). Name buffers are 256 and path buffers 512.
+- The app writes to the USB drive only in `usb:/wiiu/usbloader/cache/` (and libfat updates FSInfo when it unmounts).
+  Finding the first free cluster took 30 seconds on a 4 TB drive whose FSInfo hint was no good; see `libfat/README.md`.
+- MK8 logs `Could not load acquired RPL "mvplayer-gui"` on every start. The game doesn't have that file; it's harmless.
 - Saves go to the SD card, not the USB drive, so they stay separate from installed copies of the same game.
 - Games need their own cos.xml memory values; with the homebrew defaults DK Tropical Freeze and MK8 ran out of memory.
 - A scan of 56 games takes about 2.7 seconds; that was judged acceptable (similar to USB Loader GX).
