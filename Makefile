@@ -32,9 +32,9 @@ include $(DEVKITPRO)/wut/share/wut_rules
 #-------------------------------------------------------------------------------
 TARGET		:=	WiiUUSBLoader
 BUILD		:=	build
-SOURCES		:=	source
+SOURCES		:=	source wua
 DATA		:=	data
-INCLUDES	:=	include libfat/include
+INCLUDES	:=	include wua libfat/include
 CONTENT		:=
 ICON		:=
 TV_SPLASH	:=

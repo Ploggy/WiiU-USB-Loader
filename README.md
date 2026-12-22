@@ -9,7 +9,8 @@
 > AI-written patches ([libfat/README.md](libfat/README.md)).
 
 Run Wii U games, with their updates and DLC, from a **FAT32 USB drive** on [Aroma](https://aroma.foryour.cafe/).
-Games stay as plain folders on the drive (Loadiine style), and saves go to the SD card.
+Games are plain folders on the drive (Loadiine style) or `.wua` files (Cemu's compressed archive format), which are
+read directly without unpacking them. Saves go to the SD card.
 
 You need all three parts:
 
@@ -26,7 +27,7 @@ You need all three parts:
   such as *guiformat* to format as FAT32. Up to 2 TB with 512-byte sectors, 16 TB with 4K sectors (detected
   automatically).
 - **Daily Log** (a built-in system app): games run in its place, so don't delete it.
-- Your own game dumps (`code` / `content` / `meta`), and optionally their update and DLC.
+- Your own game dumps (`code` / `content` / `meta`), and optionally their update and DLC, or your own `.wua` files.
 
 ## Installation
 
@@ -55,6 +56,19 @@ usb:/wiiu/games/
 
 The update and DLC must belong to the same game (same last 8 digits of the title id), or the game is greyed out
 with the reason.
+
+### .wua files
+
+```
+usb:/wiiu/wua/
+    Mario Kart 8.wua           under 4 GiB: the file as it is
+    Breath of the Wild.wua/    bigger: a folder named like the file, holding chunks
+        00  01  02  03
+```
+
+A WUA holds the base game and, if you added them in Cemu, its update and DLC; all are used automatically. FAT32 can't
+hold files of 4 GiB or more, so bigger ones are split into chunks. `tools/split-wua.py` (Python 3.6+) copies and splits
+them for you: `python split-wua.py "Breath of the Wild.wua" E:\`
 
 ## Usage
 
@@ -98,4 +112,5 @@ With Docker instead: `docker build . -t wiiuusbloader-builder`, then
 
 ## License
 
-GPL-3.0, see [LICENSE](LICENSE). `libfat/` keeps its own BSD-style license.
+GPL-3.0, see [LICENSE](LICENSE). `libfat/` keeps its own BSD-style license; the zstd decoder in `wua/` is under
+[zstd's BSD license](wua/zstd-LICENSE).

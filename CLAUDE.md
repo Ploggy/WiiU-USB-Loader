@@ -15,9 +15,12 @@ All three are needed, and a change often spans more than one. Keep the version t
 ## How a launch works
 
 1. The app lists games in `usb:/wiiu/games/<folder>/` (each has `code/ content/ meta/`, optionally `update/` and `dlc/` with the same layout).
+   It also lists `.wua` archives (Cemu's ZArchive) in `usb:/wiiu/wua/`: a file, or a folder `Game.wua/` of chunks `00`,
+   `01`, ... The archive's root has one folder per title, `<title id>_v<version>` (base, update, DLC).
 2. On launch it empties `sd:/wiiu/usbloader/cache/`, then copies `code/` there, with `update/code/` merged over it (same file name: the update wins). The cache must stay while the game runs: games load some `.rpl` files later (MK8's mvplayer-gui).
 3. It reads the game's `cos.xml` memory values and sends them, with the cache path and `.rpx` name, to the Mocha fork (IPC command `0xE0`, payload starts with magic `COS1`).
-4. It writes `sd:/wiiu/usbloader/pending.txt` (line 1: game folder name, line 2: title id) and launches Daily Log.
+4. It writes `sd:/wiiu/usbloader/pending.txt` (line 1: game folder or archive name, line 2: title id, line 3: options;
+   see `launchGame`: `wua=<base title folder>` marks a WUA) and launches Daily Log.
 5. The Mocha fork serves the game's `.rpx` and `.rpl` files from the cache instead of Daily Log's code, and gives the process the game's memory layout and SDK version.
 6. The plugin sees `pending.txt` at app start, deletes it, mounts the USB drive and redirects `/vol/content` (update on top), DLC and `/vol/save` (to `sd:/wiiu/usbloader/saves/<id>`) through Aroma's ContentRedirectionModule.
 
@@ -25,6 +28,10 @@ All three are needed, and a change often spans more than one. Keep the version t
 
 - `source/main.c`: UI (SDL2), game scan, code cache, cos.xml parsing, Mocha IPC, launch.
 - `source/usb_disc.*`, `usb_partition.*`: libfat disc interface over libmocha's raw USB access, and MBR partition lookup. The plugin has identical copies: change both.
+- `wua/`: the WUA reader. `wua.c` (format, zstd, block cache; no allocation after open), `wua_source.c` (chunks as one
+  file), `fat_direct.c` (jumps read straight from the sectors: libfat's seek walks the cluster chain, ~40 ms each),
+  `wua_readahead.c` (background reads, plugin only). The plugin has an identical copy: change both.
+- `tools/split-wua.py` copies/splits WUAs to a drive; `tools/wuatool.c` checks a WUA on the PC with the same reader.
 - `libfat/`: a patched copy of libfat (512-byte and 4K sectors, cache changes; see `libfat/README.md`). The plugin has an identical copy: change both.
 
 ## Build
@@ -58,6 +65,8 @@ There is no emulator path; test on real hardware running Aroma.
 
 ## Things already learned
 
+- A black screen without sound: first check which screen the game was told to play on (TV with no HDMI connected).
+- Games with an update could crash on some launches because a folder was listed twice: see the plugin's CLAUDE.md.
 - USB drives must be FAT32 with an MBR partition table. 4K-sector drives work (the disc interface reads in the drive's own sector size).
 - Big games (BotW: Actor/Pack, Model, Terrain/A/MainField have thousands of files each) were slow because FAT has no
   directory index: libfat now keeps a name index per directory (`libfat/README.md`). The plugin mounts with a 1 MB
