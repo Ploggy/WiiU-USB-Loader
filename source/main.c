@@ -1,8 +1,9 @@
 // WiiU USB Loader launcher (phase 5).
-// Lists the games in usb:/wiiu/games (FAT32 USB drive, read with libfat over Mocha's raw USB access), shows their
-// name and icon from meta/, and launches the chosen one:
+// Lists the games on a FAT32 USB drive (read with libfat over Mocha's raw USB access): folders in usb:/wiiu/games, and
+// .wua archives in usb:/wiiu/wua (one file, or a folder Game.wua/ of chunks 00, 01, ... when bigger than FAT32
+// allows). Shows their name and icon from meta/, and launches the chosen one:
 //   1. empty sd:/wiiu/usbloader/cache, then copy its code/ folder to cache/<ID>/code; with an update/ folder,
-//      update/code is merged over it into cache/<ID>/code-v<update version>
+//      update/code is merged over it into cache/<ID>/code-v<update version> (from a WUA: the same, extracted)
 //   2. tell the Mocha fork (IPC 0xE0) to serve that code dir to the next host launch
 //   3. write sd:/wiiu/usbloader/pending.txt for the WiiU USB Loader plugin (content + save redirection)
 //   4. launch Daily Log as the host
@@ -11,6 +12,8 @@
 #include "carousel.h"
 #include "usb_disc.h"
 #include "usb_partition.h"
+#include "wua.h"
+#include "wua_source.h"
 
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
@@ -39,8 +42,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define APP_VERSION "v0.7.2" // keep in step with the plugin and the release tag
+#define APP_VERSION "v0.8.0" // keep in step with the plugin and the release tag
 #define USB_GAMES "usb:/wiiu/games"
+#define USB_WUA   "usb:/wiiu/wua"
 #define SD_ROOT   "fs:/vol/external01/"
 #define CACHE_DIR "wiiu/usbloader/cache" // relative to SD root (Mocha takes SD-relative paths)
 #define PENDING   SD_ROOT "wiiu/usbloader/pending.txt"
@@ -236,7 +240,7 @@ static void drawFrame(const char *hint) {
     fillRect(0, 0, SCREEN_W, SCREEN_H, 18, 22, 30);
     fillRect(0, 0, SCREEN_W, 80, 30, 38, 52);
     drawText(gFontBig, WHITE, 40, 16, 0, 0, "WiiU USB Loader");
-    drawText(gFontSmall, GREY, SCREEN_W - 40, 30, 2, 0, "games from usb:/wiiu/games  -  " APP_VERSION);
+    drawText(gFontSmall, GREY, SCREEN_W - 40, 30, 2, 0, "games from usb:/wiiu/games and usb:/wiiu/wua  -  " APP_VERSION);
     fillRect(0, SCREEN_H - 56, SCREEN_W, 56, 30, 38, 52);
     if (hint) drawHint(hint);
 }
@@ -420,9 +424,7 @@ static int xmlValue(const char *xml, const char *tag, char *out, size_t outSize)
 
 // ---------------------------------------------------------------- TGA icons (meta/iconTex.tga: 128x128, 24/32 bpp)
 
-static SDL_Texture *loadTga(const char *path) {
-    size_t size = 0;
-    unsigned char *d = (unsigned char *) readFile(path, 512 * 1024, &size);
+static SDL_Texture *loadTga(unsigned char *d, size_t size) { // takes ownership of d
     if (!d || size < 18) { free(d); return NULL; }
     int idLen = d[0], type = d[2], w = d[12] | d[13] << 8, h = d[14] | d[15] << 8, bpp = d[16], desc = d[17];
     if ((type != 2 && type != 10) || (bpp != 24 && bpp != 32) || w <= 0 || h <= 0 || w > 512 || h > 512) { free(d); return NULL; }
@@ -459,7 +461,8 @@ static SDL_Texture *loadTga(const char *path) {
 // ---------------------------------------------------------------- game list
 
 typedef struct {
-    char folder[256]; // folder name in usb:/wiiu/games
+    int isWua;        // 0: folder in usb:/wiiu/games, 1: archive in usb:/wiiu/wua
+    char folder[256]; // folder name in usb:/wiiu/games, or the archive's (file or chunk folder) in usb:/wiiu/wua
     char id[32];      // "[AKBE01]" in the folder name, or the title id
     char id6[8];      // GameTDB ID, from meta.xml
     char name[256];   // meta.xml longname_en, or the folder name
@@ -468,6 +471,7 @@ typedef struct {
     char updVer[16];  // update title_version, decimal (update/code/app.xml, else update/meta/meta.xml)
     int hasDlc;       // dlc/ (0005000C title) present and matching: the plugin serves it to the game's DLC calls
     char dlcTid[20], dlcVer[16], dlcGroup[12];
+    char wuaBase[64], wuaUpd[64], wuaDlc[64]; // WUA: title folders in the archive ("00050000101c9400_v0"), or empty
     SDL_Texture *icon;
 } Game;
 
@@ -531,23 +535,176 @@ static void checkDlc(Game *g, const char *baseTid) {
                            g->dlcGroup, sizeof g->dlcGroup);
 }
 
+// ---- games in .wua archives
+
+// An open archive (one at a time).
+static WuaSource gSrc;
+static Wua *gWua;
+
+static void closeArchive(void) {
+    if (gWua) { wuaClose(gWua); gWua = NULL; }
+    if (gSrc.count) wuaSourceClose(&gSrc);
+}
+
+static int openArchive(const char *archive, char *err, size_t errSize) {
+    char path[512];
+    closeArchive();
+    snprintf(path, sizeof path, USB_WUA "/%s", archive);
+    if (wuaSourceOpen(&gSrc, path, err, errSize) != 0) return -1;
+    // The app reads meta files and copies code/: a small block cache is enough; 1 MiB reads for the copy.
+    gWua = wuaOpen(wuaSourceRead, &gSrc, gSrc.total, 4, WUA_RAW_BATCH, err, errSize);
+    if (!gWua) { wuaSourceClose(&gSrc); return -1; }
+    return 0;
+}
+
+static int endsWithWua(const char *n) {
+    size_t l = strlen(n);
+    return l > 4 && strcasecmp(n + l - 4, ".wua") == 0;
+}
+
+// "<16 hex digits>_v<version>": a title folder in the archive's root.
+static int parseTitleFolder(const char *n, char *tid, unsigned long *ver) {
+    if (strlen(n) < 19 || n[16] != '_' || (n[17] != 'v' && n[17] != 'V')) return 0;
+    for (int i = 0; i < 16; i++)
+        if (!isxdigit((unsigned char) n[i])) return 0;
+    for (int i = 0; i < 16; i++) tid[i] = (char) tolower((unsigned char) n[i]);
+    tid[16] = 0;
+    *ver    = strtoul(n + 18, NULL, 10);
+    return 1;
+}
+
+// Finds the titles in the open archive: a base game (00050000, or 00050002 for demos), its update (0005000E) and DLC
+// (0005000C) with the same title id low half. With several updates or DLC versions the newest is used.
+static void findTitles(Game *g) {
+    char baseTid[17] = "", updTid[17] = "", dlcTid[17] = "";
+    unsigned long updVer = 0, dlcVer = 0;
+    for (uint32_t i = 0; i < wuaDirCount(gWua, WUA_ROOT); i++) {
+        int32_t c = wuaDirChild(gWua, WUA_ROOT, i);
+        char n[256], tid[17];
+        unsigned long ver;
+        wuaName(gWua, c, n, sizeof n);
+        if (!wuaIsDir(gWua, c) || !parseTitleFolder(n, tid, &ver)) continue;
+        if (!baseTid[0] && (strncmp(tid, "00050000", 8) == 0 || strncmp(tid, "00050002", 8) == 0)) {
+            snprintf(baseTid, sizeof baseTid, "%s", tid);
+            snprintf(g->wuaBase, sizeof g->wuaBase, "%s", n);
+        }
+    }
+    if (!baseTid[0]) { snprintf(g->problem, sizeof g->problem, "no base game in the archive (only an update or DLC?)"); return; }
+    snprintf(g->id, sizeof g->id, "%s", baseTid);
+    for (uint32_t i = 0; i < wuaDirCount(gWua, WUA_ROOT); i++) {
+        int32_t c = wuaDirChild(gWua, WUA_ROOT, i);
+        char n[256], tid[17];
+        unsigned long ver;
+        wuaName(gWua, c, n, sizeof n);
+        if (!wuaIsDir(gWua, c) || !parseTitleFolder(n, tid, &ver) || strcmp(tid + 8, baseTid + 8) != 0) continue;
+        if (strncmp(tid, "0005000e", 8) == 0 && (!updTid[0] || ver > updVer)) {
+            snprintf(updTid, sizeof updTid, "%s", tid);
+            updVer = ver;
+            snprintf(g->wuaUpd, sizeof g->wuaUpd, "%s", n);
+        } else if (strncmp(tid, "0005000c", 8) == 0 && (!dlcTid[0] || ver > dlcVer)) {
+            snprintf(dlcTid, sizeof dlcTid, "%s", tid);
+            dlcVer = ver;
+            snprintf(g->wuaDlc, sizeof g->wuaDlc, "%s", n);
+        }
+    }
+    char path[320];
+    snprintf(path, sizeof path, "%s/code", g->wuaBase);
+    int32_t n = wuaLookup(gWua, path);
+    if (n < 0 || !wuaIsDir(gWua, n)) { snprintf(g->problem, sizeof g->problem, "%s has no code/ folder", g->wuaBase); return; }
+    snprintf(path, sizeof path, "%s/content", g->wuaBase);
+    n = wuaLookup(gWua, path);
+    if (n < 0 || !wuaIsDir(gWua, n)) { snprintf(g->problem, sizeof g->problem, "%s has no content/ folder", g->wuaBase); return; }
+    if (g->wuaUpd[0]) {
+        snprintf(path, sizeof path, "%s/code", g->wuaUpd);
+        n = wuaLookup(gWua, path);
+        if (n < 0 || !wuaIsDir(gWua, n)) { g->wuaUpd[0] = 0; LOG("%s: update has no code/, ignored", g->folder); }
+        else {
+            g->hasUpdate = 1;
+            snprintf(g->updVer, sizeof g->updVer, "%lu", updVer);
+        }
+    }
+    if (g->wuaDlc[0]) {
+        snprintf(path, sizeof path, "%s/content", g->wuaDlc);
+        n = wuaLookup(gWua, path);
+        if (n < 0 || !wuaIsDir(gWua, n)) { g->wuaDlc[0] = 0; LOG("%s: DLC has no content/, ignored", g->folder); }
+    }
+    if (g->wuaDlc[0]) {
+        g->hasDlc = 1;
+        snprintf(g->dlcTid, sizeof g->dlcTid, "%s", dlcTid);
+        snprintf(g->dlcVer, sizeof g->dlcVer, "%lu", dlcVer);
+        // group id from the DLC's code/app.xml, else the usual derivation from its title id
+        snprintf(path, sizeof path, "%s/code/app.xml", g->wuaDlc);
+        char *xml = wuaReadAll(gWua, path, 64 * 1024, NULL);
+        char v[32];
+        if (xml && xmlValue(xml, "group_id", v, sizeof v)) snprintf(g->dlcGroup, sizeof g->dlcGroup, "%08lX", strtoul(v, NULL, 16));
+        else snprintf(g->dlcGroup, sizeof g->dlcGroup, "%08lX", strtoul(dlcTid + 8, NULL, 16) >> 8 & 0xFFFF);
+        free(xml);
+    }
+}
+
+static Game *newGame(void) { // a zeroed entry at the end of the list, or NULL when out of memory
+    static int cap;
+    if (gGameCount == cap) {
+        int c   = cap ? cap * 2 : 16;
+        Game *g = realloc(gGames, c * sizeof(Game));
+        if (!g) return NULL;
+        gGames = g;
+        cap    = c;
+    }
+    Game *g = &gGames[gGameCount++];
+    memset(g, 0, sizeof *g);
+    return g;
+}
+
+static void scanWuas(void) {
+    DIR *d = opendir(USB_WUA);
+    if (!d) return;
+    gWuaDirectReads = 0; // the scan reads only a few small files: no need to map the chunks' sectors
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.' || !endsWithWua(e->d_name)) continue;
+        Game *g = newGame();
+        if (!g) break;
+        g->isWua = 1;
+        snprintf(g->folder, sizeof g->folder, "%s", e->d_name);
+        snprintf(g->name, sizeof g->name, "%.*s", (int) strlen(e->d_name) - 4, e->d_name);
+        snprintf(g->id, sizeof g->id, "?");
+
+        char err[128];
+        if (openArchive(g->folder, err, sizeof err) != 0) {
+            snprintf(g->problem, sizeof g->problem, "can't read: %.100s", err);
+            continue;
+        }
+        findTitles(g);
+        if (g->wuaBase[0]) {
+            char path[320], v[256];
+            snprintf(path, sizeof path, "%s/meta/meta.xml", g->wuaBase);
+            char *xml = wuaReadAll(gWua, path, 256 * 1024, NULL);
+            if (xml && xmlValue(xml, "longname_en", v, sizeof v)) snprintf(g->name, sizeof g->name, "%s", v);
+            free(xml);
+            snprintf(path, sizeof path, "%s/meta/iconTex.tga", g->wuaBase);
+            size_t size        = 0;
+            unsigned char *tga = (unsigned char *) wuaReadAll(gWua, path, 512 * 1024, &size);
+            g->icon            = loadTga(tga, size);
+        }
+        closeArchive();
+    }
+    gWuaDirectReads = 1;
+    closedir(d);
+}
+
+// ---- games in folders
+
 static int cmpGames(const void *a, const void *b) { return strcasecmp(((const Game *) a)->name, ((const Game *) b)->name); }
 
-static void scanGames(void) {
+static void scanFolders(void) {
     DIR *d = opendir(USB_GAMES);
     if (!d) return;
     struct dirent *e;
-    int cap = 0;
     while ((e = readdir(d))) {
         if (e->d_name[0] == '.' || e->d_type != DT_DIR) continue;
-        if (gGameCount == cap) {
-            cap = cap ? cap * 2 : 16;
-            Game *g = realloc(gGames, cap * sizeof(Game));
-            if (!g) break;
-            gGames = g;
-        }
-        Game *g = &gGames[gGameCount++];
-        memset(g, 0, sizeof *g);
+        Game *g = newGame();
+        if (!g) break;
         snprintf(g->folder, sizeof g->folder, "%s", e->d_name);
         snprintf(g->name, sizeof g->name, "%s", e->d_name);
         gameIdFromFolder(g->folder, g->id, sizeof g->id);
@@ -580,9 +737,16 @@ static void scanGames(void) {
         if (!g->problem[0] && isDir(path)) checkDlc(g, tid);
 
         snprintf(path, sizeof path, USB_GAMES "/%s/meta/iconTex.tga", g->folder);
-        g->icon = loadTga(path);
+        size_t tgaSize = 0;
+        unsigned char *tga = (unsigned char *) readFile(path, 512 * 1024, &tgaSize);
+        g->icon = loadTga(tga, tgaSize);
     }
     closedir(d);
+}
+
+static void scanGames(void) {
+    scanFolders();
+    scanWuas();
     if (gGameCount > 1) qsort(gGames, gGameCount, sizeof(Game), cmpGames);
 }
 
@@ -672,12 +836,54 @@ static int fail(const char *line1, const char *fmt, ...) {
     return -1;
 }
 
-// path = update/code/<name> if the game has an update that contains it, else code/<name>.
-static void codeFile(const Game *g, const char *srcBase, const char *srcUpd, const char *name, char *path, size_t size) {
-    struct stat st;
-    snprintf(path, size, "%s/%s", srcUpd, name);
-    if (g->hasUpdate && stat(path, &st) == 0) return;
-    snprintf(path, size, "%s/%s", srcBase, name);
+// A small file of the game's code/: the update's if it has one with that name, else the base game's.
+static char *readCodeFile(const Game *g, const char *name, size_t maxSize) {
+    char path[768];
+    for (int pass = g->hasUpdate ? 1 : 0; pass >= 0; pass--) {
+        char *data;
+        if (g->isWua) {
+            snprintf(path, sizeof path, "%s/code/%s", pass ? g->wuaUpd : g->wuaBase, name);
+            data = wuaReadAll(gWua, path, maxSize, NULL);
+        } else {
+            snprintf(path, sizeof path, USB_GAMES "/%s/%scode/%s", g->folder, pass ? "update/" : "", name);
+            data = readFile(path, maxSize, NULL);
+        }
+        if (data) return data;
+    }
+    return NULL;
+}
+
+typedef struct {
+    char name[256];
+    uint64_t size;
+    const char *dir; // folder games: where the file is
+    int32_t node;    // WUA: its node in the archive
+} CodeEntry;
+typedef struct { CodeEntry *e; int n, cap, fromUpdate; uint64_t total; } CodeList;
+
+// Adds a file, replacing an earlier one of the same name (base first, then update: the update's wins).
+static int addCode(CodeList *l, const char *name, uint64_t size, const char *dir, int32_t node, int fromUpdate) {
+    int i = 0;
+    while (i < l->n && strcasecmp(l->e[i].name, name) != 0) i++;
+    if (i == l->n) {
+        if (l->n == l->cap) {
+            int cap       = l->cap ? l->cap * 2 : 32;
+            CodeEntry *ne = realloc(l->e, cap * sizeof(CodeEntry));
+            if (!ne) return -1;
+            l->e   = ne;
+            l->cap = cap;
+        }
+        l->n++;
+    } else {
+        l->total -= l->e[i].size;
+    }
+    snprintf(l->e[i].name, sizeof l->e[i].name, "%s", name);
+    l->e[i].size = size;
+    l->e[i].dir  = dir;
+    l->e[i].node = node;
+    l->total += size;
+    l->fromUpdate += fromUpdate;
+    return 0;
 }
 
 static void drawProgress(const Game *g, const char *what, uint64_t done, uint64_t total) {
@@ -702,6 +908,7 @@ static int prepareCode(const Game *g, char *rpx, size_t rpxSize, char *cacheRel,
     char srcBase[512], srcUpd[512], cacheAbs[512];
     snprintf(srcBase, sizeof srcBase, USB_GAMES "/%s/code", g->folder);
     snprintf(srcUpd, sizeof srcUpd, USB_GAMES "/%s/update/code", g->folder);
+    // A WUA is already open here (launchGame).
     if (g->hasUpdate) snprintf(cacheRel, cacheRelSize, CACHE_DIR "/%s/code-v%s", g->id, g->updVer);
     else snprintf(cacheRel, cacheRelSize, CACHE_DIR "/%s/code", g->id);
     snprintf(cacheAbs, sizeof cacheAbs, SD_ROOT "%s", cacheRel);
@@ -713,9 +920,7 @@ static int prepareCode(const Game *g, char *rpx, size_t rpxSize, char *cacheRel,
     // Its memory values go to the Mocha fork with the code dir.
     rpx[0] = 0;
     memset(&gCos, 0, sizeof gCos);
-    char path[768];
-    codeFile(g, srcBase, srcUpd, "cos.xml", path, sizeof path);
-    char *cos = readFile(path, 256 * 1024, NULL);
+    char *cos = readCodeFile(g, "cos.xml", 256 * 1024);
     if (cos) {
         parseCos(cos);
         char arg[256];
@@ -729,8 +934,7 @@ static int prepareCode(const Game *g, char *rpx, size_t rpxSize, char *cacheRel,
     // app.xml <sdk_version> (decimal): the host should report the game's SDK, not Daily Log's 20910. coreinit picks
     // per-SDK behaviour from it, e.g. whether other threads are stopped when the game exits (Minecraft, SDK 21213,
     // crashed in its server thread on every exit).
-    codeFile(g, srcBase, srcUpd, "app.xml", path, sizeof path);
-    char *app = gCos.magic == USBLDR_COS_MAGIC ? readFile(path, 64 * 1024, NULL) : NULL;
+    char *app = gCos.magic == USBLDR_COS_MAGIC ? readCodeFile(g, "app.xml", 64 * 1024) : NULL;
     if (app) {
         char v[32];
         if (gCos.magic == USBLDR_COS_MAGIC && xmlValue(app, "sdk_version", v, sizeof v)) {
@@ -742,88 +946,89 @@ static int prepareCode(const Game *g, char *rpx, size_t rpxSize, char *cacheRel,
 
     // Collect the file list and total size first, for the progress bar.
     // Base code/ first, then update/code/: an update file replaces the base file of the same name.
-    typedef struct { char name[256]; uint64_t size; const char *dir; } Entry;
-    Entry *list = NULL;
-    int n = 0, cap = 0, nUpd = 0;
-    uint64_t total = 0;
-    char firstRpx[64] = "";
+    CodeList l = {0};
     const char *dirs[2] = {srcBase, srcUpd};
     for (int pass = 0; pass < (g->hasUpdate ? 2 : 1); pass++) {
-        DIR *d = opendir(dirs[pass]);
-        if (!d) { free(list); return fail("Can't open the game's code/ folder", "%s (errno %d)", dirs[pass], errno); }
-        struct dirent *e;
-        while ((e = readdir(d))) {
-            if (e->d_name[0] == '.' || e->d_type == DT_DIR) continue;
-            int i = 0;
-            while (i < n && strcasecmp(list[i].name, e->d_name) != 0) i++;
-            if (i == n) {
-                if (n == cap) {
-                    cap       = cap ? cap * 2 : 32;
-                    Entry *nl = realloc(list, cap * sizeof(Entry));
-                    if (!nl) break;
-                    list = nl;
-                }
-                n++;
-            } else {
-                total -= list[i].size;
+        char name[256], path[768];
+        int bad = 0;
+        if (g->isWua) {
+            snprintf(path, sizeof path, "%s/code", pass ? g->wuaUpd : g->wuaBase);
+            int32_t d = wuaLookup(gWua, path);
+            if (d < 0 || !wuaIsDir(gWua, d)) { free(l.e); return fail("The game's code/ folder is missing", "%s", path); }
+            for (uint32_t k = 0; k < wuaDirCount(gWua, d) && !bad; k++) {
+                int32_t c = wuaDirChild(gWua, d, k);
+                if (wuaIsDir(gWua, c)) continue;
+                wuaName(gWua, c, name, sizeof name);
+                bad = addCode(&l, name, wuaFileSize(gWua, c), NULL, c, pass);
             }
-            snprintf(list[i].name, sizeof list[i].name, "%s", e->d_name);
-            list[i].dir = dirs[pass];
-            snprintf(path, sizeof path, "%s/%s", dirs[pass], e->d_name);
-            struct stat st;
-            list[i].size = stat(path, &st) == 0 ? (uint64_t) st.st_size : 0;
-            total += list[i].size;
-            nUpd += pass;
+        } else {
+            DIR *d = opendir(dirs[pass]);
+            if (!d) { free(l.e); return fail("Can't open the game's code/ folder", "%s (errno %d)", dirs[pass], errno); }
+            struct dirent *e;
+            while (!bad && (e = readdir(d))) {
+                if (e->d_name[0] == '.' || e->d_type == DT_DIR) continue;
+                snprintf(path, sizeof path, "%s/%s", dirs[pass], e->d_name);
+                struct stat st;
+                if (stat(path, &st) != 0) { closedir(d); free(l.e); return fail("Can't read the game's code/ folder", "%s (errno %d)", path, errno); }
+                bad = addCode(&l, e->d_name, (uint64_t) st.st_size, dirs[pass], -1, pass);
+            }
+            closedir(d);
         }
-        closedir(d);
-    }
-    for (int i = 0; i < n && !firstRpx[0]; i++) {
-        size_t l = strlen(list[i].name);
-        if (l > 4 && strcasecmp(list[i].name + l - 4, ".rpx") == 0) snprintf(firstRpx, sizeof firstRpx, "%s", list[i].name);
+        if (bad) { free(l.e); return fail("Out of memory", "code file list"); }
     }
 
-    if (!rpx[0]) snprintf(rpx, rpxSize, "%s", firstRpx);
+    // No argstr: the first .rpx.
     int found = 0;
-    for (int i = 0; i < n; i++) found |= strcasecmp(list[i].name, rpx) == 0;
-    if (!rpx[0] || !found) { free(list); return fail("No main .rpx in the game's code/ folder", "cos.xml names \"%s\"", rpx); }
+    for (int i = 0; i < l.n; i++) {
+        size_t len = strlen(l.e[i].name);
+        if (!rpx[0] && len > 4 && strcasecmp(l.e[i].name + len - 4, ".rpx") == 0) snprintf(rpx, rpxSize, "%s", l.e[i].name);
+        found |= rpx[0] && strcasecmp(l.e[i].name, rpx) == 0;
+    }
+    if (!found) { free(l.e); return fail("No main .rpx in the game's code/ folder", "cos.xml names \"%s\"", rpx); }
 
     size_t bufSize = 1024 * 1024;
     void *buf      = memalign(0x40, bufSize);
-    if (!buf) { free(list); return fail("Out of memory", "copy buffer"); }
+    if (!buf) { free(l.e); return fail("Out of memory", "copy buffer"); }
     uint64_t done = 0;
-    int copied = 0, ret = 0;
-    OSTime t0 = OSGetTime();
-    for (int i = 0; i < n && ret == 0; i++) {
+    int ret       = 0;
+    OSTime t0     = OSGetTime();
+    for (int i = 0; i < l.n && ret == 0; i++) {
+        const CodeEntry *e = &l.e[i];
         char src[768], dst[768];
-        snprintf(src, sizeof src, "%s/%s", list[i].dir, list[i].name);
-        snprintf(dst, sizeof dst, "%s/%s", cacheAbs, list[i].name);
-        struct stat ds;
-        if (stat(dst, &ds) == 0 && (uint64_t) ds.st_size == list[i].size) { done += list[i].size; continue; }
-        FILE *in = fopen(src, "rb"), *out = in ? fopen(dst, "wb") : NULL;
-        if (!in || !out) {
-            ret = fail("Can't copy the game's code to the SD card", "%s (errno %d)", list[i].name, errno);
-        } else {
-            size_t r;
-            while ((r = fread(buf, 1, bufSize, in)) > 0) {
-                if (fwrite(buf, 1, r, out) != r) { ret = fail("Writing to the SD card failed", "%s (errno %d) - is it full?", list[i].name, errno); break; }
-                done += r;
-                drawProgress(g, "Copying game code to the SD card...", done, total);
-            }
-            if (ret == 0 && ferror(in)) ret = fail("Reading from the USB drive failed", "%s (errno %d)", list[i].name, errno);
+        snprintf(dst, sizeof dst, "%s/%s", cacheAbs, e->name);
+        FILE *in = NULL;
+        if (!g->isWua) {
+            snprintf(src, sizeof src, "%s/%s", e->dir, e->name);
+            in = fopen(src, "rb");
+            if (!in) { ret = fail("Can't read the game's code from the USB drive", "%s (errno %d)", e->name, errno); break; }
+        }
+        FILE *out = fopen(dst, "wb");
+        if (!out) {
+            ret = fail("Can't write the game's code to the SD card", "%s (errno %d)", e->name, errno);
+            if (in) fclose(in);
+            break;
+        }
+        for (uint64_t o = 0; o < e->size;) {
+            int64_t r = in ? (int64_t) fread(buf, 1, bufSize, in) : wuaRead(gWua, e->node, o, buf, bufSize);
+            if (r <= 0) { ret = fail("Reading from the USB drive failed", "%s at offset %llu", e->name, (unsigned long long) o); break; }
+            if (fwrite(buf, 1, (size_t) r, out) != (size_t) r) { ret = fail("Writing to the SD card failed", "%s (errno %d) - is it full?", e->name, errno); break; }
+            o += (uint64_t) r;
+            done += (uint64_t) r;
+            drawProgress(g, g->isWua ? "Extracting game code to the SD card..." : "Copying game code to the SD card...", done, l.total);
         }
         if (in) fclose(in);
-        if (out && fclose(out) != 0 && ret == 0) ret = fail("Writing to the SD card failed", "%s (errno %d)", list[i].name, errno);
-        if (ret != 0) remove(dst); // don't leave a partial file that could pass the size check later
-        copied++;
+        if (fclose(out) != 0 && ret == 0) ret = fail("Writing to the SD card failed", "%s (errno %d)", e->name, errno);
+        if (ret != 0) remove(dst);
     }
     free(buf);
-    free(list);
-    LOG("code/: %d files (%d from update v%s), %d copied, %llu ms, rpx %s", n, nUpd, g->hasUpdate ? g->updVer : "-", copied, (unsigned long long) OSTicksToMilliseconds(OSGetTime() - t0), rpx);
+    free(l.e);
+    LOG("code/: %d files (%d from update v%s), %llu bytes, %llu ms, rpx %s", l.n, l.fromUpdate, g->hasUpdate ? g->updVer : "-",
+        (unsigned long long) l.total, (unsigned long long) OSTicksToMilliseconds(OSGetTime() - t0), rpx);
     return ret;
 }
 
 static int launchGame(const Game *g) {
-    if (g->problem[0]) return fail("This game folder is incomplete", "%s", g->problem);
+    if (g->problem[0]) return fail(g->isWua ? "This WUA can't be started" : "This game folder is incomplete", "%s", g->problem);
     if (!gMochaOk) return fail("Mocha isn't running", "WiiU USB Loader needs Aroma with the WiiU USB Loader Mocha build.");
     if (gPluginLoaded == 0)
         return fail("The WiiU USB Loader plugin isn't installed", "Put WiiUUSBLoader.wps in sd:/wiiu/environments/aroma/plugins and restart the console.");
@@ -832,14 +1037,23 @@ static int launchGame(const Game *g) {
 
     char rpx[64], cacheRel[256];
     drawProgress(g, "Checking cached game code...", 0, 0);
-    if (prepareCode(g, rpx, sizeof rpx, cacheRel, sizeof cacheRel) != 0) return -1;
+    char err[128];
+    if (g->isWua && openArchive(g->folder, err, sizeof err) != 0) return fail("Can't read the WUA", "%s: %s", g->folder, err);
+    int prepared = prepareCode(g, rpx, sizeof rpx, cacheRel, sizeof cacheRel);
+    closeArchive();
+    if (prepared != 0) return -1;
     drawProgress(g, "Starting...", 1, 1);
 
     FILE *pf = fopen(PENDING, "w");
     if (!pf) return fail("Can't write to the SD card", "pending.txt (errno %d)", errno);
-    // Line 3, options for the plugin: "update" (merge update/content), "dlc=<title id>,<version>,<group id>".
-    fprintf(pf, "%s\n%s\n%s", g->folder, g->id, g->hasUpdate ? "update" : "");
-    if (g->hasDlc) fprintf(pf, "%sdlc=%s,%s,%s", g->hasUpdate ? " " : "", g->dlcTid, g->dlcVer, g->dlcGroup);
+    // Line 1: folder or archive name, line 2: id (save folder), line 3: space-separated options for the plugin:
+    //   folder: "update" (merge update/content), "dlc=<title id>,<version>,<group id>"
+    //   WUA:    "wua=<base title folder>", "update=<title folder>", the same dlc=, and "dlcdir=<title folder>"
+    fprintf(pf, "%s\n%s\n", g->folder, g->id);
+    if (g->isWua) fprintf(pf, "wua=%s ", g->wuaBase);
+    if (g->hasUpdate) fprintf(pf, g->isWua ? "update=%s " : "update ", g->wuaUpd);
+    if (g->hasDlc) fprintf(pf, "dlc=%s,%s,%s ", g->dlcTid, g->dlcVer, g->dlcGroup);
+    if (g->hasDlc && g->isWua) fprintf(pf, "dlcdir=%s ", g->wuaDlc);
     fprintf(pf, "\n");
     if (g->hasDlc) LOG("DLC %s v%s group %s", g->dlcTid, g->dlcVer, g->dlcGroup);
     fclose(pf);
@@ -997,8 +1211,8 @@ int main(int argc, char **argv) {
         scanGames();
         LOG("%d games found in %lu ms (%lu-byte sectors), plugin loaded: %d", gGameCount,
             (unsigned long) OSTicksToMilliseconds(OSGetTime() - scanStart), (unsigned long) usbDiscSectorSize(), gPluginLoaded);
-        if (!isDir(USB_GAMES)) {
-            fail("No /wiiu/games folder on the USB drive", "Put each game in usb:/wiiu/games/<Name [ID]>/ with code, content and meta.");
+        if (!isDir(USB_GAMES) && !isDir(USB_WUA)) {
+            fail("No games folder on the USB drive", "Put game folders in usb:/wiiu/games/ or .wua files in usb:/wiiu/wua/.");
             screen = SCREEN_ERROR;
         }
     }
@@ -1079,7 +1293,7 @@ int main(int argc, char **argv) {
             if (!gGameCount) {
                 drawText(gFont, WHITE, SCREEN_W / 2, 260, 1, 0, "No games found");
                 drawText(gFontSmall, GREY, SCREEN_W / 2, 320, 1, 0, "Put each game in usb:/wiiu/games/<Name [ID]>/");
-                drawText(gFontSmall, GREY, SCREEN_W / 2, 356, 1, 0, "with its code, content and meta folders.");
+                drawText(gFontSmall, GREY, SCREEN_W / 2, 356, 1, 0, "(code, content and meta), or as a .wua in usb:/wiiu/wua/.");
             }
             for (int i = top; i < gGameCount && i < top + rows; i++) {
                 const Game *g = &gGames[i];
@@ -1093,7 +1307,7 @@ int main(int argc, char **argv) {
                 }
                 drawText(gFont, g->problem[0] ? DIM : WHITE, 164, y + 14, 0, SCREEN_W - 260, "%s", g->name);
                 if (g->problem[0]) drawText(gFontSmall, RED, 164, y + 60, 0, 0, "%s  -  %s", g->id, g->problem);
-                else drawText(gFontSmall, GREY, 164, y + 60, 0, 0, "%s%s%s%s", g->id, g->hasUpdate ? "  -  update v" : "",
+                else drawText(gFontSmall, GREY, 164, y + 60, 0, 0, "%s%s%s%s%s", g->isWua ? "WUA  -  " : "", g->id, g->hasUpdate ? "  -  update v" : "",
                               g->hasUpdate ? g->updVer : "", g->hasDlc ? "  -  DLC" : "");
             }
             if (gGameCount > rows) drawText(gFontSmall, GREY, SCREEN_W - 40, 100, 2, 0, "%d / %d", sel + 1, gGameCount);
