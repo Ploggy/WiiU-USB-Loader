@@ -1123,7 +1123,9 @@ static int makeForwarder(const Game *g) {
     name[n] = 0;
 
     char target[512], metaDir[512], path[768], author[128] = "WiiU USB Loader";
-    snprintf(target, sizeof target, SD_ROOT "wiiu/apps/%s - %s.wuhb", name, g->id);
+    snprintf(target, sizeof target, SD_ROOT "wiiu/apps/WiiUUSBLoader/%s - %s.wuhb", name, g->id);
+    char old[512]; // where earlier versions put forwarders: tidy that copy away
+    snprintf(old, sizeof old, SD_ROOT "wiiu/apps/%s - %s.wuhb", name, g->id);
     snprintf(metaDir, sizeof metaDir, USB_GAMES "/%s/meta", g->folder);
     snprintf(path, sizeof path, "%s/meta.xml", metaDir);
     char *xml = readFile(path, 256 * 1024, NULL);
@@ -1132,9 +1134,10 @@ static int makeForwarder(const Game *g) {
         if (xmlValue(xml, "publisher_en", v, sizeof v)) snprintf(author, sizeof author, "%s", v);
         free(xml);
     }
-    mkdirs(SD_ROOT "wiiu/apps");
+    mkdirs(SD_ROOT "wiiu/apps/WiiUUSBLoader");
     if (forwarderCreate(target, g->folder, g->name, author, metaDir) != 0)
         return fail("Couldn't write the forwarder", "Check the SD card isn't full or locked.");
+    remove(old);
     fail("Added to the Wii U Menu", "Close the loader to see %s.", g->name);
     gNotice = 1;
     return 0;
@@ -1222,6 +1225,7 @@ int main(int argc, char **argv) {
     const int rowH = 112, listY = 100, rows = 5;
     int carousel = loadView();
     carouselInit(gGameCount);
+    carouselSetFont(gFontBig);
     for (int i = 0; i < gGameCount; i++) carouselSetGame(i, gGames[i].id6, gGames[i].icon);
     // Started from a forwarder: go straight to its game
     readWantedGame();
@@ -1247,6 +1251,19 @@ int main(int argc, char **argv) {
         if (!running) break;
         pollInput();
 
+        if (screen == SCREEN_LIST && carouselPlaying()) { // the case is opening: no other input until it's done
+            if (gPressed & BTN_B) carouselSkip();
+            drawFrame(NULL);
+            carouselDraw(gRen, sel);
+            drawText(gFont, WHITE, SCREEN_W / 2, 610, 1, 1180, "%s", gGames[sel].name);
+            SDL_RenderPresent(gRen);
+            if (carouselDone()) {
+                carouselReset();
+                carouselStop();
+                screen = launchGame(&gGames[sel]) == 0 ? SCREEN_LAUNCHING : SCREEN_ERROR;
+            }
+            continue;
+        }
         if (screen == SCREEN_LIST) {
             if (gGameCount) {
                 if (!carousel && (gPressed & BTN_UP)) sel = (sel + gGameCount - 1) % gGameCount;
@@ -1264,6 +1281,7 @@ int main(int argc, char **argv) {
             }
             if (carousel && gGameCount) carouselTouch(&sel);
             if ((gPressed & BTN_A) && gGameCount) {
+                if (carousel && !gGames[sel].problem[0]) { carouselPlay(sel); continue; }
                 carouselStop();
                 if (launchGame(&gGames[sel]) == 0) screen = SCREEN_LAUNCHING;
                 else screen = SCREEN_ERROR;
