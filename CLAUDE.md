@@ -37,7 +37,7 @@ All three are needed, and a change often spans more than one. Keep the version t
 ## Build
 
 ```
-make            # devkitPro with wiiu-dev, wiiu-sdl2, wiiu-sdl2_ttf and libmocha installed
+make            # devkitPro with wiiu-dev, wiiu-sdl2, wiiu-sdl2_ttf, wiiu-sdl2_image, wiiu-curl and libmocha installed
 ```
 On Windows run it from devkitPro's MSYS2 shell. `make` also builds `libfat/`. Docker: see README.
 libmocha is built from source: github.com/wiiu-env/libmocha (`make && make install`).

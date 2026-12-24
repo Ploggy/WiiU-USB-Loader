@@ -86,7 +86,7 @@ You need [devkitPro](https://devkitpro.org/wiki/Getting_Started) and two librari
      where it says `pacman` below, then open a new shell.
 2. **Install the packages:**
    ```
-   pacman -S --needed git wiiu-dev wiiu-sdl2 wiiu-sdl2_ttf
+   pacman -S --needed git wiiu-dev wiiu-sdl2 wiiu-sdl2_ttf wiiu-sdl2_image wiiu-curl
    ```
 3. **Build and install libmocha** (not in pacman):
    ```

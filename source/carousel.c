@@ -18,6 +18,10 @@ typedef struct {
     int front;          // the art is the front cover only
     SDL_atomic_t state; // 0 waiting, 1 decoded, 2 no art, 3 loaded
     int errors;         // failed attempts, used by the download thread only
+    SDL_Texture *disc;  // the disc art, kept only for games near the selection
+    SDL_Surface *dready;
+    SDL_atomic_t dstate; // 0 waiting, 1 decoded, 2 no art, 3 loaded
+    int derrors;
 } Case;
 
 static Case *gCase;
@@ -37,6 +41,7 @@ void carouselSetGame(int i, const char *id6, SDL_Texture *icon) {
     if (i >= gCount) return;
     snprintf(gCase[i].id, sizeof gCase[i].id, "%s", id6);
     gCase[i].icon = icon;
+    if (icon) SDL_SetTextureBlendMode(icon, SDL_BLENDMODE_BLEND);
     if (i == gCount - 1) start();
 }
 
@@ -161,6 +166,65 @@ static void getCover(Case *g) {
 }
 
 static int worker(void *unused);
+
+// ---- disc art: wiiu/disc/<region>/<ID>.png on GameTDB, kept as the original PNG on the SD card
+
+static int decodeDisc(Case *g, const char *path) {
+    SDL_Surface *img = IMG_Load(path);
+    if (!img) return 0;
+    SDL_Surface *src = SDL_ConvertSurfaceFormat(img, SDL_PIXELFORMAT_RGBA32, 0);
+    SDL_FreeSurface(img);
+    if (!src) return 0;
+    if (src->w > 400) {
+        SDL_Surface *out = SDL_CreateRGBSurfaceWithFormat(0, 400, src->h * 400 / src->w, 32, SDL_PIXELFORMAT_RGBA32);
+        if (out && !SDL_SoftStretchLinear(src, NULL, out, NULL)) { SDL_FreeSurface(src); src = out; }
+        else SDL_FreeSurface(out);
+    }
+    g->dready = src;
+    SDL_AtomicSet(&g->dstate, 1);
+    return 1;
+}
+
+static void getDisc(Case *g) {
+    char path[200], none[200], url[200], alt[8];
+    struct stat st;
+    if (!g->id[0]) { SDL_AtomicSet(&g->dstate, 2); return; }
+    snprintf(path, sizeof path, COVERS "/%s-disc.png", g->id);
+    snprintf(none, sizeof none, COVERS "/%s-disc.none", g->id);
+    if (!stat(path, &st)) { if (decodeDisc(g, path)) return; remove(path); }
+    if (!stat(none, &st)) { SDL_AtomicSet(&g->dstate, 2); return; }
+    const char *region = "EN";
+    switch (g->id[3]) {
+        case 'E': region = "US"; break;
+        case 'J': region = "JA"; break;
+        case 'D': region = "DE"; break;
+        case 'F': region = "FR"; break;
+        case 'S': region = "ES"; break;
+        case 'I': region = "IT"; break;
+    }
+    snprintf(alt, sizeof alt, "%s", g->id);
+    alt[3] = alt[3] == 'E' ? 'P' : 'E';
+    const char *ids[] = {g->id, alt}, *try[] = {region, "US", "EN", "JA", "FR", "DE", "ES", "IT", "AU"};
+    for (int n = 0; n < 2; n++)
+        for (int i = 0; i < 9; i++) {
+            if (SDL_AtomicGet(&gQuit)) return;
+            snprintf(url, sizeof url, "http://art.gametdb.com/wiiu/disc/%s/%s.png", try[i], ids[n]);
+            int r = fetch(url, path);
+            if (r == 0) {
+                if (decodeDisc(g, path)) return;
+                remove(path);
+            } else if (r < 0) {
+                WHBLogPrintf("[covers] disc %s failed, attempt %d: %s", g->id, g->derrors + 1, url);
+                if (++g->derrors >= 3) SDL_AtomicSet(&g->dstate, 2);
+                SDL_Delay(500);
+                return;
+            }
+        }
+    WHBLogPrintf("[covers] no disc art found for '%s'", g->id);
+    FILE *mark = fopen(none, "wb");
+    if (mark) fclose(mark);
+    SDL_AtomicSet(&g->dstate, 2);
+}
 static void start(void) {
     if (gThread) return;
     SDL_AtomicSet(&gQuit, 0);
@@ -178,7 +242,15 @@ static int worker(void *unused) {
                 int i = sel + s * d;
                 if (i >= 0 && i < gCount && !SDL_AtomicGet(&gCase[i].state)) next = &gCase[i];
             }
-        if (next) getCover(next);
+        if (next) { getCover(next); continue; }
+        // covers are done: fetch the disc art for the selection and its neighbours
+        Case *disc = NULL;
+        for (int d = 0; d <= 2 && !disc; d++)
+            for (int s = -1; s <= 1 && !disc; s += 2) {
+                int i = sel + s * d;
+                if (i >= 0 && i < gCount && !SDL_AtomicGet(&gCase[i].dstate)) disc = &gCase[i];
+            }
+        if (disc) getDisc(disc);
         else SDL_Delay(50);
     }
     return 0;
@@ -191,6 +263,17 @@ void carouselStop(void) {
     gThread = NULL;
 }
 
+// Animation state: gPlaying is the opening sequence, a* describe the case being drawn right now
+static float gUvRot, gAlphaMul = 1;
+static float aOpen, aLift, aSpin, aAlpha = 1, aDiscAlpha = 1;
+static int gPlaying, gDone;
+static Uint32 gT0;
+static float gSpinAngle;
+static TTF_Font *gFont;
+static SDL_Texture *gStand;
+void carouselSetFont(TTF_Font *f) { gFont = f; }
+static float ease01(float x) { return x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x); }
+
 // One face from its top-left corner, r across and h down. round0/round1 round the left/right corners.
 static void face(SDL_Renderer *ren, SDL_Texture *tex, float u0, float u1, const float o[3], const float r[3],
                  float h, float yaw, float cx, float cz, SDL_Color col, float round0, float round1) {
@@ -199,6 +282,7 @@ static void face(SDL_Renderer *ren, SDL_Texture *tex, float u0, float u1, const 
     SDL_Vertex v[(N + 1) * (M + 1)];
     int idx[N * M * 6], n = 0;
     float c = cosf(yaw), s = sinf(yaw), w = hypotf(r[0], r[2]);
+    col.a = (Uint8) (col.a * gAlphaMul);
     for (int j = 0; j <= M; j++) {
         float b = row[j], dist = (b < 0.5f ? b : 1 - b) * h;
         float in0 = dist < round0 ? round0 - sqrtf(dist * (2 * round0 - dist)) : 0;
@@ -213,6 +297,11 @@ static void face(SDL_Renderer *ren, SDL_Texture *tex, float u0, float u1, const 
             p->color       = col;
             p->tex_coord.x = u0 + (u1 - u0) * a;
             p->tex_coord.y = b;
+            if (gUvRot != 0) { // spin the picture on its face
+                float du = p->tex_coord.x - 0.5f, dv = p->tex_coord.y - 0.5f;
+                p->tex_coord.x = 0.5f + du * cosf(gUvRot) - dv * sinf(gUvRot);
+                p->tex_coord.y = 0.5f + du * sinf(gUvRot) + dv * cosf(gUvRot);
+            }
         }
     }
     SDL_FPoint tl = v[0].position, tr = v[N].position, bl = v[M * (N + 1)].position;
@@ -257,21 +346,151 @@ static void rimBand(SDL_Renderer *ren, float W, float H, float R, float z0, floa
     SDL_RenderGeometry(ren, NULL, v, ROWS * 2, idx, n);
 }
 
-// A translucent blue Wii U case with the paper sleeve set into it
+static int toScreen(float lx, float ly, float lz, float yaw, float cx, float cz, SDL_FPoint *out) {
+    float c = cosf(yaw), sn = sinf(yaw), X = lx * c + lz * sn + cx, Z = -lx * sn + lz * c + cz;
+    out->x = 2 * (640 + 1000 * X / Z);
+    out->y = 2 * (350 - 1000 * ly / Z);
+    return Z > 0.2f;
+}
+
+static void circle3D(SDL_Renderer *ren, float x0, float y0, float z0, float rad, SDL_Color col,
+                     float yaw, float cx, float cz) {
+    enum { N = 48 };
+    SDL_Vertex v[N + 2];
+    int idx[N * 3];
+    SDL_FPoint p;
+    col.a = (Uint8) (col.a * gAlphaMul);
+    toScreen(x0, y0, z0, yaw, cx, cz, &p);
+    v[0] = (SDL_Vertex){p, col, {0, 0}};
+    for (int i = 0; i <= N; i++) {
+        float a = 6.2831853f * i / N;
+        toScreen(x0 + rad * cosf(a), y0 + rad * sinf(a), z0, yaw, cx, cz, &p);
+        v[i + 1] = (SDL_Vertex){p, col, {0, 0}};
+    }
+    if ((v[1].position.x - v[0].position.x) * (v[1 + N / 4].position.y - v[0].position.y) -
+            (v[1].position.y - v[0].position.y) * (v[1 + N / 4].position.x - v[0].position.x) >= 0)
+        return; // facing away
+    for (int i = 0; i < N; i++) { idx[i * 3] = 0; idx[i * 3 + 1] = i + 1; idx[i * 3 + 2] = i + 2; }
+    SDL_RenderGeometry(ren, NULL, v, N + 2, idx, N * 3);
+}
+
+// The disc art on a round mesh. The picture turns inside it, so coordinates never leave the image.
+static void discMesh(SDL_Renderer *ren, SDL_Texture *tex, float x0, float y0, float z0, float rad, float spin,
+                     float yaw, float cx, float cz) {
+    enum { RINGS = 6, SEGS = 48, NV = 1 + RINGS * SEGS };
+    SDL_Vertex v[NV];
+    int idx[(SEGS * 3) + (RINGS - 1) * SEGS * 6], n = 0;
+    SDL_Color col = {255, 255, 255, (Uint8) (255 * gAlphaMul)};
+    SDL_FPoint p;
+    toScreen(x0, y0, z0, yaw, cx, cz, &p);
+    v[0] = (SDL_Vertex){p, col, {0.5f, 0.5f}};
+    for (int r = 1; r <= RINGS; r++)
+        for (int k = 0; k < SEGS; k++) {
+            float rho = (float) r / RINGS, a = 6.2831853f * k / SEGS;
+            toScreen(x0 + rad * rho * cosf(a), y0 + rad * rho * sinf(a), z0, yaw, cx, cz, &p);
+            float ta = a - spin; // sample the picture from the turned direction
+            v[1 + (r - 1) * SEGS + k] = (SDL_Vertex){p, col, {0.5f + 0.5f * rho * cosf(ta), 0.5f - 0.5f * rho * sinf(ta)}};
+        }
+    SDL_FPoint c = v[0].position, e0 = v[1].position, e1 = v[1 + SEGS / 4].position;
+    if ((e0.x - c.x) * (e1.y - c.y) - (e0.y - c.y) * (e1.x - c.x) >= 0) return; // facing away
+    for (int k = 0; k < SEGS; k++) { idx[n++] = 0; idx[n++] = 1 + k; idx[n++] = 1 + (k + 1) % SEGS; }
+    for (int r = 1; r < RINGS; r++)
+        for (int k = 0; k < SEGS; k++) {
+            int a = 1 + (r - 1) * SEGS + k, b = 1 + (r - 1) * SEGS + (k + 1) % SEGS, c2 = a + SEGS, d = b + SEGS;
+            int q[] = {a, c2, b, b, c2, d};
+            for (int j = 0; j < 6; j++) idx[n++] = q[j];
+        }
+    SDL_RenderGeometry(ren, tex, v, NV, idx, n);
+}
+
+static SDL_Texture *standIn(SDL_Renderer *ren);
+
+// The disc: on its tray, or lifted out towards the viewer
+static void drawDisc(SDL_Renderer *ren, const Case *g, float yaw, float x, float z) {
+    const float W = 0.36f, D = 0.038f;
+    float rd = 0.32f, dx = -W * aLift, dy = -0.015f * aLift, dz = D - 0.009f - 0.5f * aLift;
+    gAlphaMul = aDiscAlpha;
+    if (g->disc) {
+        discMesh(ren, g->disc, dx, dy, dz, rd, aSpin, yaw, x, z);
+    } else {
+        SDL_Texture *stand = standIn(ren);
+        if (stand) discMesh(ren, stand, dx, dy, dz, rd, aSpin, yaw, x, z);
+    }
+    gAlphaMul = aAlpha;
+}
+
+// A plain printed disc reading "Wii U DISC", for games with no disc art
+static SDL_Texture *standIn(SDL_Renderer *ren) {
+    if (gStand) return gStand;
+    enum { N = 400 };
+    SDL_Surface *s = SDL_CreateRGBSurfaceWithFormat(0, N, N, 32, SDL_PIXELFORMAT_RGBA32);
+    if (!s) return NULL;
+    Uint32 *px = s->pixels;
+    for (int y = 0; y < N; y++)
+        for (int x = 0; x < N; x++) {
+            float dx = x - N / 2 + 0.5f, dy = y - N / 2 + 0.5f, r = hypotf(dx, dy) / (N / 2);
+            Uint8 R = 240, G = 245, B = 250, A = 255;
+            if (r > 0.965f) { R = 196; G = 203; B = 212; }
+            else if (dy < 0 && r > 0.55f) { R = 60; G = 168; B = 228; }               // a blue sweep, so the turning shows
+            else if (r < 0.27f) { R = 224; G = 236; B = 246; A = 150; }               // the clear ring round the hub
+            else if (r < 0.285f) { R = 150; G = 162; B = 178; }
+            float edge = (1 - r) * (N / 2), hub = (r - 0.075f) * (N / 2);
+            float k = (edge < 0 ? 0 : edge > 1 ? 1 : edge) * (hub < 0 ? 0 : hub > 1 ? 1 : hub);
+            px[y * N + x] = SDL_MapRGBA(s->format, R, G, B, (Uint8) (A * k));
+        }
+    if (gFont) {
+        const char *lines[] = {"Wii U", "DISC"};
+        int ys[] = {292, 344};
+        for (int i = 0; i < 2; i++) {
+            SDL_Surface *t = TTF_RenderUTF8_Blended(gFont, lines[i], (SDL_Color){34, 96, 150, 255});
+            SDL_Surface *t32 = t ? SDL_ConvertSurfaceFormat(t, SDL_PIXELFORMAT_RGBA32, 0) : NULL;
+            if (t) SDL_FreeSurface(t);
+            if (!t32) continue;
+            SDL_Surface *big = SDL_CreateRGBSurfaceWithFormat(0, t32->w * 2, t32->h * 2, 32, SDL_PIXELFORMAT_RGBA32);
+            if (big && !SDL_SoftStretchLinear(t32, NULL, big, NULL)) {
+                SDL_Rect d = {N / 2 - big->w / 2, ys[i] - big->h / 2, big->w, big->h};
+                SDL_BlitSurface(big, NULL, s, &d);
+            }
+            SDL_FreeSurface(big);
+            SDL_FreeSurface(t32);
+        }
+    }
+    gStand = SDL_CreateTextureFromSurface(ren, s);
+    SDL_FreeSurface(s);
+    if (gStand) SDL_SetTextureBlendMode(gStand, SDL_BLENDMODE_BLEND);
+    return gStand;
+}
+
+// A translucent blue Wii U case, whose front cover can swing open to show the disc on its tray
 static void drawCase(SDL_Renderer *ren, const Case *g, float yaw, float x, float z) {
     const float W = 0.36f, H = 1.02f, D = 0.038f, S = 0.025f, R = 0.035f, M = 0.012f;
-    const float front[] = {-W, H / 2, -D}, fr[] = {2 * W, 0, 0};
+    float phi = aOpen * 2.96f, cp = cosf(phi), sp = sinf(phi);
+    float hz = -D + (2 * D - 0.003f) * ease01(aOpen); // the cover ends up in the same plane as the tray
     const float spine[] = {-W, H / 2, D}, sr[] = {0, 0, -2 * D};
     const float back[] = {W, H / 2, D}, br[] = {-2 * W, 0, 0};
-    const float fa[] = {-W + M / 2, H / 2 - M, -D}, ar[] = {2 * W - M * 1.5f, 0, 0};
     const float ba[] = {W - M, H / 2 - M, D}, bar[] = {-2 * W + M * 1.5f, 0, 0};
     const float sa[] = {-W, H / 2 - M, D};
+    // the front cover, hinged along the spine: its far edge swings out towards the viewer
+    float aw = 2 * W - M * 1.5f;
+    const float hinge[] = {-W, H / 2, hz}, fr[] = {2 * W * cp, 0, -2 * W * sp};
+    const float fa[] = {-W + M / 2 * cp, H / 2 - M, hz - M / 2 * sp}, ar[] = {aw * cp, 0, -aw * sp};
+    const float fin[] = {hinge[0] + fr[0], H / 2, hinge[2] + fr[2]}, frin[] = {-fr[0], 0, -fr[2]};
+    const float fin2[] = {fin[0] + frin[0] * (M * 1.4f / (2 * W)), H / 2 - M, fin[2] + frin[2] * (M * 1.4f / (2 * W))};
+    const float frin2[] = {frin[0] * (1 - 2.8f * M / (2 * W)), 0, frin[2] * (1 - 2.8f * M / (2 * W))};
     SDL_Texture *full = g->cover && !g->front ? g->cover : NULL;
     SDL_Color lit = {255, 255, 255, 255}, side = {200, 200, 200, 255};
     SDL_Color shell = {70, 180, 232, 255}, rim = {45, 140, 200, 255}, seam = {20, 80, 130, 255};
+    SDL_Color tray = {78, 186, 238, 255}, trayDark = {46, 140, 198, 255}, inner = {62, 160, 214, 255};
 
-    face(ren, NULL, 0, 1, front, fr, H, yaw, x, z, shell, 0, R);
+    gAlphaMul = aAlpha;
     face(ren, NULL, 0, 1, spine, sr, H, yaw, x, z, rim, 0, 0);
+    if (aOpen > 0.001f) { // the spine's inner wall, joining cover and tray, seen from either side
+        SDL_Color wall = {52, 152, 208, 255};
+        const float w0[] = {-W, H / 2, hz}, w1[] = {0, 0, D - 0.003f - hz};
+        const float v0[] = {-W, H / 2, D - 0.003f}, v1[] = {0, 0, hz - (D - 0.003f)};
+        face(ren, NULL, 0, 1, w0, w1, H, yaw, x, z, wall, 0, 0);
+        face(ren, NULL, 0, 1, v0, v1, H, yaw, x, z, wall, 0, 0);
+    }
     face(ren, NULL, 0, 1, back, br, H, yaw, x, z, shell, R, 0);
     rimBand(ren, W, H, R, -D, D, yaw, x, z, rim);
     rimBand(ren, W, H, R, -0.004f, 0.004f, yaw, x, z, seam); // where the case opens
@@ -287,28 +506,90 @@ static void drawCase(SDL_Renderer *ren, const Case *g, float yaw, float x, float
     face(ren, NULL, 0, 1, o2, r0, 0.006f, yaw, x, z, lip, 0, 0);
     face(ren, NULL, 0, 1, o3, r3, len, yaw, x, z, seam, 0, 0);
 
-    if (full) {
-        face(ren, full, 0.5f + S, 1, fa, ar, H - 2 * M, yaw, x, z, lit, 0, R / 2);
+    if (full) { // the spine and back of the wrap
         face(ren, full, 0.5f - S, 0.5f + S, sa, sr, H - 2 * M, yaw, x, z, side, 0, 0);
         face(ren, full, 0, 0.5f - S, ba, bar, H - 2 * M, yaw, x, z, lit, R / 2, 0);
-    } else if (g->cover) {
-        face(ren, g->cover, 0, 1, fa, ar, H - 2 * M, yaw, x, z, lit, 0, R / 2);
-    } else if (g->icon) {
-        const float o[] = {-0.25f, 0.25f, -D}, r[] = {0.5f, 0, 0};
-        face(ren, g->icon, 0, 1, o, r, 0.5f, yaw, x, z, lit, 0, 0);
     }
-    // Gloss: a soft band of light that slides as the case turns
-    float at = -0.15f + yaw * 0.5f;
-    SDL_Color glint = {255, 255, 255, 30};
-    const float g1[] = {at, H / 2, -D}, g2[] = {at + 0.05f, H / 2, -D}, gr[] = {0.14f, 0, 0}, gr2[] = {0.04f, 0, 0};
-    if (fabsf(at) < W - 0.14f) {
-        face(ren, NULL, 0, 1, g1, gr, H, yaw, x, z, glint, 0, 0);
-        face(ren, NULL, 0, 1, g2, gr2, H, yaw, x, z, glint, 0, 0);
+
+    if (aOpen > 0.001f) { // the tray, with the disc on it
+        const float t0[] = {-W, H / 2, D - 0.003f}, tr[] = {2 * W, 0, 0};
+        const float t1[] = {-W + M * 1.4f, H / 2 - M * 1.4f, D - 0.0045f}, t1r[] = {2 * W - M * 2.8f, 0, 0};
+        face(ren, NULL, 0, 1, t0, tr, H, yaw, x, z, shell, 0, R);
+        face(ren, NULL, 0, 1, t1, t1r, H - M * 2.8f, yaw, x, z, tray, 0, R * .6f);
+        // the disc well: a shadowed wall, then a floor shifted a little so the upper left edge stays dark
+        circle3D(ren, 0, 0, D - 0.0035f, 0.352f, (SDL_Color){28, 112, 172, 255}, yaw, x, z);
+        circle3D(ren, 0.005f, -0.005f, D - 0.0040f, 0.344f, (SDL_Color){72, 180, 234, 255}, yaw, x, z);
+        circle3D(ren, 0, 0, D - 0.0050f, 0.150f, (SDL_Color){66, 170, 226, 255}, yaw, x, z);
+        circle3D(ren, 0, 0, D - 0.0060f, 0.098f, trayDark, yaw, x, z);               // the hub
+        circle3D(ren, 0, 0, D - 0.0075f, 0.080f, inner, yaw, x, z);
+        for (int k = 0; k < 6; k++) {                                                // its six teeth
+            float a = k * 1.0471976f + 0.5235988f;
+            circle3D(ren, 0.063f * cosf(a), 0.063f * sinf(a), D - 0.0090f, 0.0155f, (SDL_Color){132, 210, 246, 255}, yaw, x, z);
+        }
+        circle3D(ren, 0, 0, D - 0.0100f, 0.040f, (SDL_Color){52, 146, 204, 255}, yaw, x, z);
+
+        if (aLift <= 0.02f) drawDisc(ren, g, yaw, x, z); // still lying on the tray, so the cover can hide it
+        gAlphaMul = aAlpha;
     }
+
+    // the front cover: plastic shell, then the sleeve set into it
+    face(ren, NULL, 0, 1, hinge, fr, H, yaw, x, z, shell, 0, R);
+    if (full) face(ren, full, 0.5f + S, 1, fa, ar, H - 2 * M, yaw, x, z, lit, 0, R / 2);
+    else if (g->cover) face(ren, g->cover, 0, 1, fa, ar, H - 2 * M, yaw, x, z, lit, 0, R / 2);
+    else if (g->icon) {
+        const float oi[] = {-W + (0.11f + M) * cp, 0.25f, hz - (0.11f + M) * sp}, ri[] = {0.5f * cp, 0, -0.5f * sp};
+        face(ren, g->icon, 0, 1, oi, ri, 0.5f, yaw, x, z, lit, 0, 0);
+    }
+    if (aOpen < 0.01f) { // gloss: a soft band of light that slides as the case turns
+        float at = -0.15f + yaw * 0.5f;
+        SDL_Color glint = {255, 255, 255, 30};
+        const float g1[] = {at, H / 2, -D}, g2[] = {at + 0.05f, H / 2, -D}, gr[] = {0.14f, 0, 0}, gr2[] = {0.04f, 0, 0};
+        if (fabsf(at) < W - 0.14f) {
+            face(ren, NULL, 0, 1, g1, gr, H, yaw, x, z, glint, 0, 0);
+            face(ren, NULL, 0, 1, g2, gr2, H, yaw, x, z, glint, 0, 0);
+        }
+    }
+    // the inside of the cover, once it has swung past upright
+    face(ren, NULL, 0, 1, fin, frin, H, yaw, x, z, shell, R, 0);
+    face(ren, NULL, 0, 1, fin2, frin2, H - 2 * M, yaw, x, z, inner, R * .6f, R * .3f);
+    if (aOpen > 0.5f) { // two clips on the cover's inside (position along it: 0 is its outer edge, 1 the spine)
+        float h2 = H - 2 * M, nx = sinf(phi), nz = cosf(phi);
+        struct { float a0, a1, b0, b1, rnd; SDL_Color c; int layer; } p[] = {
+            {0.03f, 0.150f, 0.185f, 0.305f, 0.008f, {44, 140, 198, 255}, 1},   // upper clip
+            {0.03f, 0.150f, 0.185f, 0.205f, 0.004f, {128, 208, 246, 255}, 2},
+            {0.03f, 0.150f, 0.695f, 0.815f, 0.008f, {44, 140, 198, 255}, 1},   // lower clip
+            {0.03f, 0.150f, 0.695f, 0.715f, 0.004f, {128, 208, 246, 255}, 2},
+        };
+        gAlphaMul = aAlpha * ease01((aOpen - 0.5f) / 0.5f);
+        for (unsigned i = 0; i < sizeof p / sizeof *p; i++) {
+            float e = 0.0012f * p[i].layer;
+            const float o[] = {fin2[0] + frin2[0] * p[i].a0 + nx * e, fin2[1] - h2 * p[i].b0, fin2[2] + frin2[2] * p[i].a0 + nz * e};
+            const float r[] = {frin2[0] * (p[i].a1 - p[i].a0), 0, frin2[2] * (p[i].a1 - p[i].a0)};
+            face(ren, NULL, 0, 1, o, r, h2 * (p[i].b1 - p[i].b0), yaw, x, z, p[i].c, p[i].rnd, p[i].rnd);
+        }
+        gAlphaMul = aAlpha;
+    }
+    if (aOpen > 0.001f && aLift > 0.02f) drawDisc(ren, g, yaw, x, z); // lifted out: in front of everything
+    gAlphaMul = 1;
 }
 
 // Turns at most one decoded cover into a texture per frame, nearest first
 static void upload(SDL_Renderer *ren, int sel) {
+    for (int i = 0; i < gCount; i++) {
+        Case *g = &gCase[i];
+        int ds  = SDL_AtomicGet(&g->dstate);
+        if (abs(i - sel) > 2 && ds == 3) {
+            SDL_DestroyTexture(g->disc);
+            g->disc = NULL;
+            SDL_AtomicSet(&g->dstate, 0);
+        } else if (ds == 1) {
+            g->disc = SDL_CreateTextureFromSurface(ren, g->dready);
+            SDL_FreeSurface(g->dready);
+            g->dready = NULL;
+            if (g->disc) SDL_SetTextureBlendMode(g->disc, SDL_BLENDMODE_BLEND);
+            SDL_AtomicSet(&g->dstate, g->disc ? 3 : 2);
+        }
+    }
     for (int i = 0; i < gCount; i++) {
         Case *g = &gCase[i];
         if (abs(i - sel) > KEEP && SDL_AtomicGet(&g->state) == 3) {
@@ -325,6 +606,7 @@ static void upload(SDL_Renderer *ren, int sel) {
             g->cover = SDL_CreateTextureFromSurface(ren, g->ready);
             SDL_FreeSurface(g->ready);
             g->ready = NULL;
+            if (g->cover) SDL_SetTextureBlendMode(g->cover, SDL_BLENDMODE_BLEND);
             SDL_AtomicSet(&g->state, g->cover ? 3 : 2);
             return;
         }
@@ -347,14 +629,38 @@ void carouselDraw(SDL_Renderer *ren, int sel) {
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
     if (fabsf(sel - pos) > NEAR) pos = sel;
     pos += (sel - pos) * 0.18f;
+    float t = 0;
+    if (gPlaying) {
+        static Uint32 last;
+        Uint32 now = SDL_GetTicks();
+        t = (now - gT0) / 1000.0f;
+        float dt = last && now > last ? (now - last) / 1000.0f : 0;
+        last = now;
+        gSpinAngle += 24 * ease01((t - 0.6f) / 0.8f) * dt;
+        if (t > 2.35f) gDone = 1;
+    }
     for (int d = 3; d >= 0; d--)
         for (int s = -1; s <= 1; s += 2) {
             int i = sel + s * d;
             if ((!d && s > 0) || i < 0 || i >= gCount) continue;
             float off = i - pos, k = off < -1 ? -1 : off > 1 ? 1 : off;
             float sway = 0.5f * sinf(SDL_GetTicks() / 1100.0f) * (1 - fabsf(k));
-            drawCase(ren, &gCase[i], sway - 0.7f * k, off * 0.55f + k * 0.3f, 2.0f + fabsf(k) * 0.8f);
+            float yaw = sway - 0.7f * k, cx = off * 0.55f + k * 0.3f;
+            aOpen = aLift = aSpin = 0; aAlpha = aDiscAlpha = 1;
+            if (gPlaying && i == sel) {
+                aOpen = ease01(t / 0.9f); aLift = ease01((t - 0.75f) / 0.7f); aSpin = gSpinAngle;
+                aAlpha = 1 - ease01((t - 1.55f) / 0.5f); aDiscAlpha = 1 - ease01((t - 2.0f) / 0.3f);
+                yaw *= 1 - aOpen; cx += 0.36f * aOpen;
+            } else if (gPlaying) aAlpha = 1 - 0.85f * ease01(t / 0.6f);
+            drawCase(ren, &gCase[i], yaw, cx, 2.0f + fabsf(k) * 0.8f);
         }
+    aOpen = aLift = aSpin = 0; aAlpha = aDiscAlpha = 1;
     SDL_SetRenderTarget(ren, screen);
     SDL_RenderCopy(ren, big, NULL, NULL);
 }
+
+void carouselPlay(int sel) { gPlaying = 1; gDone = 0; gSpinAngle = 0; gT0 = SDL_GetTicks(); }
+int carouselPlaying(void) { return gPlaying; }
+int carouselDone(void) { return gDone; }
+void carouselSkip(void) { if (gPlaying) gDone = 1; }
+void carouselReset(void) { gPlaying = gDone = 0; }
