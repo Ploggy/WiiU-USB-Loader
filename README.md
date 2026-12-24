@@ -70,9 +70,15 @@ A WUA holds the base game and, if you added them in Cemu, its update and DLC; al
 hold files of 4 GiB or more, so bigger ones are split into chunks. [`tools/split-wua.py`](tools/split-wua.py) (Python 3.6+) copies and splits
 them for you: `python split-wua.py "Breath of the Wild.wua" E:\`
 
+On Windows you can also drop `.wua` files on [`tools/split-wua-drop.bat`](tools/split-wua-drop.bat), which needs
+nothing installed. The result goes to `split_wua` next to it; copy what's in there to `wiiu/wua/` on the USB drive.
+
 ## Usage
 
-Open *WiiU USB Loader*, pick a game, press **A**. It copies the game's code to the SD card and starts it. Saves go to
+Open *WiiU USB Loader*, pick a game, press **A**. The game's code is read straight from the USB drive.
+A `.wua` game's code is first unpacked to a temporary folder there, `usb:/wiiu/usbloader/cache/`, which is emptied on
+every launch: don't unplug the drive while it does that. If either isn't possible (no free space on the drive, or an older
+Mocha fork), the code is copied to the SD card instead. Saves go to
 `sd:/wiiu/usbloader/saves/<title id>/`, kept apart from installed copies of the same game.
 
 ## Building
