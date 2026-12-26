@@ -10,7 +10,8 @@
 
 #define COVERS "fs:/vol/external01/wiiu/usbloader/covers"
 #define NEAR 4    // cases drawn either side of the selection
-#define KEEP 75   // covers kept loaded either side, so scrolling back doesn't reload them
+#define KEEP 8     // covers held in memory either side of the selection (about 17 in all)
+#define PREFETCH 75 // covers saved to the SD card ahead of time, so scrolling stays smooth; not held in memory
 
 typedef struct {
     char id[8];
@@ -24,6 +25,7 @@ typedef struct {
     SDL_Surface *dready;
     SDL_atomic_t dstate; // 0 waiting, 1 decoded, 2 no art, 3 loaded
     int derrors;
+    int prefetched, prefetching; // download thread only: art fetched ahead of time, kept on the SD card not in memory
 } Case;
 
 static Case *gCase;
@@ -103,6 +105,10 @@ static int decode(Case *g, const char *path) {
     snprintf(bmp, sizeof bmp, COVERS "/%s.bmp", g->id);
     snprintf(tmp, sizeof tmp, "%s.tmp", bmp);
     if (SDL_SaveBMP(small, tmp) || rename(tmp, bmp)) remove(tmp);
+    if (g->prefetching) { // only wanted on the SD card for now
+        SDL_FreeSurface(small);
+        return 1;
+    }
     ready(g, small);
     return 1;
 }
@@ -120,6 +126,20 @@ static SDL_Surface *loadBmp(const char *path) {
     free(buf);
     fclose(f);
     return img;
+}
+
+static void getCover(Case *g);
+
+// Saves a cover to the SD card without keeping it in memory
+static void prefetchCover(Case *g) {
+    char p[200];
+    struct stat st;
+    g->prefetched = 1;
+    snprintf(p, sizeof p, COVERS "/%s.bmp", g->id);
+    if (!g->id[0] || !stat(p, &st)) return; // nothing to fetch, or already saved
+    g->prefetching = 1;
+    getCover(g);
+    g->prefetching = 0;
 }
 
 static void getCover(Case *g) {
@@ -267,7 +287,15 @@ static int worker(void *unused) {
                 int i = sel + s * d;
                 if (i >= 0 && i < gCount && !SDL_AtomicGet(&gCase[i].dstate)) disc = &gCase[i];
             }
-        if (disc) getDisc(disc);
+        if (disc) { getDisc(disc); continue; }
+        // nothing urgent: save covers a little further out, ready for when the selection gets there
+        Case *far = NULL;
+        for (int d = KEEP + 1; d <= PREFETCH && !far; d++)
+            for (int s = -1; s <= 1 && !far; s += 2) {
+                int i = sel + s * d;
+                if (i >= 0 && i < gCount && !gCase[i].prefetched && !SDL_AtomicGet(&gCase[i].state)) far = &gCase[i];
+            }
+        if (far) prefetchCover(far);
         else SDL_Delay(50);
     }
     return 0;
@@ -627,9 +655,14 @@ static void upload(SDL_Renderer *ren, int sel, int budgetMs) {
     }
     for (int i = 0; i < gCount; i++) {
         Case *g = &gCase[i];
-        if (abs(i - sel) > KEEP && SDL_AtomicGet(&g->state) == 3) {
+        int st = SDL_AtomicGet(&g->state);
+        if (abs(i - sel) > KEEP && st == 3) {
             SDL_DestroyTexture(g->cover);
             g->cover = NULL;
+            SDL_AtomicSet(&g->state, 0);
+        } else if (abs(i - sel) > KEEP && st == 1) { // decoded but not yet used, and now out of range
+            SDL_FreeSurface(g->ready);
+            g->ready = NULL;
             SDL_AtomicSet(&g->state, 0);
         }
     }
