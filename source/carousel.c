@@ -1,4 +1,5 @@
 #include "carousel.h"
+#include "default_disc_png.h" // data/default_disc.png, built into the app
 #include <SDL2/SDL_image.h>
 #include <curl/curl.h>
 #include <whb/log.h>
@@ -14,6 +15,7 @@
 typedef struct {
     char id[8];
     SDL_Texture *icon, *cover;
+    Uint32 coverAt;     // when the cover appeared on screen, for the fade-in (0: no fade)
     SDL_Surface *ready; // decoded by the download thread, waiting to become a texture
     int front;          // the art is the front cover only
     SDL_atomic_t state; // 0 waiting, 1 decoded, 2 no art, 3 loaded
@@ -105,11 +107,26 @@ static int decode(Case *g, const char *path) {
     return 1;
 }
 
+// Reads the whole file with one big read (much faster from the SD card than row by row)
+static SDL_Surface *loadBmp(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    SDL_Surface *img = NULL;
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    unsigned char *buf = size > 0 ? malloc(size) : NULL;
+    if (buf && fread(buf, 1, size, f) == (size_t) size) img = SDL_LoadBMP_RW(SDL_RWFromConstMem(buf, (int) size), 1);
+    free(buf);
+    fclose(f);
+    return img;
+}
+
 static void getCover(Case *g) {
     char path[200], front[200], url[200], alt[8], four[8], alt4[8], none[200];
     struct stat st;
     snprintf(path, sizeof path, COVERS "/%s.bmp", g->id);
-    SDL_Surface *saved = SDL_LoadBMP(path);
+    SDL_Surface *saved = loadBmp(path);
     if (saved) { ready(g, saved); return; }
     snprintf(four, sizeof four, "%.4s", g->id);
     // Art already on the card, including files added by hand under the 6 or 4 character ID
@@ -269,6 +286,7 @@ static float aOpen, aLift, aSpin, aAlpha = 1, aDiscAlpha = 1;
 static int gPlaying, gDone;
 static Uint32 gT0;
 static float gSpinAngle;
+static int gShown; // the carousel has been drawn at least once
 static TTF_Font *gFont;
 static SDL_Texture *gStand;
 void carouselSetFont(TTF_Font *f) { gFont = f; }
@@ -419,9 +437,19 @@ static void drawDisc(SDL_Renderer *ren, const Case *g, float yaw, float x, float
     gAlphaMul = aAlpha;
 }
 
-// A plain printed disc reading "Wii U DISC", for games with no disc art
+// The default disc, for games with no disc art: the built-in "Wii U DISC" picture
 static SDL_Texture *standIn(SDL_Renderer *ren) {
     if (gStand) return gStand;
+    SDL_Surface *pic = IMG_Load_RW(SDL_RWFromConstMem(default_disc_png, (int) default_disc_png_size), 1);
+    if (pic) {
+        gStand = SDL_CreateTextureFromSurface(ren, pic);
+        SDL_FreeSurface(pic);
+        if (gStand) {
+            SDL_SetTextureBlendMode(gStand, SDL_BLENDMODE_BLEND);
+            return gStand;
+        }
+    }
+    // (if the picture can't be read, the plain disc below is drawn instead)
     enum { N = 400 };
     SDL_Surface *s = SDL_CreateRGBSurfaceWithFormat(0, N, N, 32, SDL_PIXELFORMAT_RGBA32);
     if (!s) return NULL;
@@ -478,6 +506,8 @@ static void drawCase(SDL_Renderer *ren, const Case *g, float yaw, float x, float
     const float fin2[] = {fin[0] + frin[0] * (M * 1.4f / (2 * W)), H / 2 - M, fin[2] + frin[2] * (M * 1.4f / (2 * W))};
     const float frin2[] = {frin[0] * (1 - 2.8f * M / (2 * W)), 0, frin[2] * (1 - 2.8f * M / (2 * W))};
     SDL_Texture *full = g->cover && !g->front ? g->cover : NULL;
+    float fc = 1; // how far the artwork has faded in
+    if (g->cover && g->coverAt) { fc = (SDL_GetTicks() - g->coverAt) / 260.0f; if (fc > 1) fc = 1; }
     SDL_Color lit = {255, 255, 255, 255}, side = {200, 200, 200, 255};
     SDL_Color shell = {70, 180, 232, 255}, rim = {45, 140, 200, 255}, seam = {20, 80, 130, 255};
     SDL_Color tray = {78, 186, 238, 255}, trayDark = {46, 140, 198, 255}, inner = {62, 160, 214, 255};
@@ -506,11 +536,13 @@ static void drawCase(SDL_Renderer *ren, const Case *g, float yaw, float x, float
     face(ren, NULL, 0, 1, o2, r0, 0.006f, yaw, x, z, lip, 0, 0);
     face(ren, NULL, 0, 1, o3, r3, len, yaw, x, z, seam, 0, 0);
 
+    gAlphaMul = aAlpha * fc;
     if (full) { // the spine and back of the wrap
         face(ren, full, 0.5f - S, 0.5f + S, sa, sr, H - 2 * M, yaw, x, z, side, 0, 0);
         face(ren, full, 0, 0.5f - S, ba, bar, H - 2 * M, yaw, x, z, lit, R / 2, 0);
     }
 
+    gAlphaMul = aAlpha;
     if (aOpen > 0.001f) { // the tray, with the disc on it
         const float t0[] = {-W, H / 2, D - 0.003f}, tr[] = {2 * W, 0, 0};
         const float t1[] = {-W + M * 1.4f, H / 2 - M * 1.4f, D - 0.0045f}, t1r[] = {2 * W - M * 2.8f, 0, 0};
@@ -534,12 +566,14 @@ static void drawCase(SDL_Renderer *ren, const Case *g, float yaw, float x, float
 
     // the front cover: plastic shell, then the sleeve set into it
     face(ren, NULL, 0, 1, hinge, fr, H, yaw, x, z, shell, 0, R);
-    if (full) face(ren, full, 0.5f + S, 1, fa, ar, H - 2 * M, yaw, x, z, lit, 0, R / 2);
-    else if (g->cover) face(ren, g->cover, 0, 1, fa, ar, H - 2 * M, yaw, x, z, lit, 0, R / 2);
-    else if (g->icon) {
+    if (g->icon && (!g->cover || fc < 1)) { // the game's icon, until its artwork has arrived
         const float oi[] = {-W + (0.11f + M) * cp, 0.25f, hz - (0.11f + M) * sp}, ri[] = {0.5f * cp, 0, -0.5f * sp};
         face(ren, g->icon, 0, 1, oi, ri, 0.5f, yaw, x, z, lit, 0, 0);
     }
+    gAlphaMul = aAlpha * fc;
+    if (full) face(ren, full, 0.5f + S, 1, fa, ar, H - 2 * M, yaw, x, z, lit, 0, R / 2);
+    else if (g->cover) face(ren, g->cover, 0, 1, fa, ar, H - 2 * M, yaw, x, z, lit, 0, R / 2);
+    gAlphaMul = aAlpha;
     if (aOpen < 0.01f) { // gloss: a soft band of light that slides as the case turns
         float at = -0.15f + yaw * 0.5f;
         SDL_Color glint = {255, 255, 255, 30};
@@ -574,7 +608,8 @@ static void drawCase(SDL_Renderer *ren, const Case *g, float yaw, float x, float
 }
 
 // Turns at most one decoded cover into a texture per frame, nearest first
-static void upload(SDL_Renderer *ren, int sel) {
+static void upload(SDL_Renderer *ren, int sel, int budgetMs) {
+    Uint64 t0 = SDL_GetPerformanceCounter();
     for (int i = 0; i < gCount; i++) {
         Case *g = &gCase[i];
         int ds  = SDL_AtomicGet(&g->dstate);
@@ -607,8 +642,9 @@ static void upload(SDL_Renderer *ren, int sel) {
             SDL_FreeSurface(g->ready);
             g->ready = NULL;
             if (g->cover) SDL_SetTextureBlendMode(g->cover, SDL_BLENDMODE_BLEND);
+            g->coverAt = gShown ? SDL_GetTicks() : 0; // covers ready before the first frame need no fade
             SDL_AtomicSet(&g->state, g->cover ? 3 : 2);
-            return;
+            if ((SDL_GetPerformanceCounter() - t0) * 1000 / SDL_GetPerformanceFrequency() >= (Uint64) budgetMs) return;
         }
 }
 
@@ -618,7 +654,7 @@ void carouselDraw(SDL_Renderer *ren, int sel) {
     if (!gCount) return;
     SDL_AtomicSet(&gSel, sel);
     start();
-    upload(ren, sel);
+    upload(ren, sel, 6);
     if (!big) big = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, 2560, 1440);
     if (!big) return;
     SDL_SetTextureBlendMode(big, SDL_BLENDMODE_BLEND);
@@ -655,6 +691,7 @@ void carouselDraw(SDL_Renderer *ren, int sel) {
             drawCase(ren, &gCase[i], yaw, cx, 2.0f + fabsf(k) * 0.8f);
         }
     aOpen = aLift = aSpin = 0; aAlpha = aDiscAlpha = 1;
+    gShown = 1;
     SDL_SetRenderTarget(ren, screen);
     SDL_RenderCopy(ren, big, NULL, NULL);
 }
@@ -664,3 +701,15 @@ int carouselPlaying(void) { return gPlaying; }
 int carouselDone(void) { return gDone; }
 void carouselSkip(void) { if (gPlaying) gDone = 1; }
 void carouselReset(void) { gPlaying = gDone = 0; }
+
+void carouselPrepare(SDL_Renderer *ren, int sel) { upload(ren, sel, 25); }
+
+// 1 once the cases around the selection each have their cover (or are known to have none)
+int carouselReadyAround(int sel, int radius) {
+    for (int i = sel - radius; i <= sel + radius; i++) {
+        if (i < 0 || i >= gCount) continue;
+        int st = SDL_AtomicGet(&gCase[i].state);
+        if (st == 0 || st == 1) return 0;
+    }
+    return 1;
+}

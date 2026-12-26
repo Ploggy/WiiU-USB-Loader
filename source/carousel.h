@@ -12,3 +12,5 @@ int carouselDone(void);
 void carouselSkip(void);
 void carouselReset(void);
 void carouselSetFont(TTF_Font *f); // used for the lettering on the stand-in disc
+void carouselPrepare(SDL_Renderer *ren, int sel); // turn finished covers into textures, without drawing
+int carouselReadyAround(int sel, int radius);

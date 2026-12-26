@@ -1401,6 +1401,8 @@ int main(int argc, char **argv) {
     const int rowH = 112, listY = 100, rows = 5;
     int carousel = loadView();
     carouselInit(gGameCount);
+    Uint32 loadStart = SDL_GetTicks();
+    int coversReady = 0;
     carouselSetFont(gFontBig);
     for (int i = 0; i < gGameCount; i++) carouselSetGame(i, gGames[i].id6, gGames[i].icon);
     // Started from a forwarder: go straight to its game
@@ -1439,6 +1441,17 @@ int main(int argc, char **argv) {
                 screen = launchGame(&gGames[sel]) == 0 ? SCREEN_LAUNCHING : SCREEN_ERROR;
             }
             continue;
+        }
+        if (screen == SCREEN_LIST && carousel && gGameCount && !coversReady) {
+            // hold the first frame until the covers round the selection are ready, so they don't pop in
+            carouselPrepare(gRen, sel);
+            if (carouselReadyAround(sel, 3) || SDL_GetTicks() - loadStart > 3000) coversReady = 1;
+            else {
+                drawFrame(NULL);
+                drawText(gFont, GREY, SCREEN_W / 2, SCREEN_H / 2 - 20, 1, 0, "Loading covers...");
+                SDL_RenderPresent(gRen);
+                continue;
+            }
         }
         if (screen == SCREEN_LIST) {
             if (gGameCount) {

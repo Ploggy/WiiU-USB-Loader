@@ -179,6 +179,10 @@ $(OFILES_SRC)	: $(HFILES_BIN)
 	@echo $(notdir $<)
 	@$(bin2o)
 
+%.png.o	%_png.h :	%.png
+	@echo $(notdir $<)
+	@$(bin2o)
+
 # The program inside each forwarder
 forwarder.elf: $(FORWARDER)/forwarder.cpp
 	@echo $(notdir $<)
